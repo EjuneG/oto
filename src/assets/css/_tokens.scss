@@ -1,0 +1,132 @@
+/* ==========================================================================
+   Studio Cassette — fonts + design tokens
+   PRODUCT.md + DESIGN.md + .impeccable/shape-brief.md (approved 2026-05-10)
+
+   Shared partial: imported by both the main app (global.scss) and the
+   mini-player entry (src/mini/mini.scss). Keep it free of element selectors
+   and layout — it declares fonts and custom properties only.
+
+   Color strategy: committed. Warm-tinted graphite housing carries ~70% of
+   the surface, saturated Tape Orange-Red is worn by the active region
+   (the bottom 88px tape compartment).  No #000, no #fff anywhere.
+
+   Dark-only — light theme removed 2026-05-11 per PRODUCT.md "dark is the
+   default and the optimization target".
+   ========================================================================== */
+
+@font-face {
+  font-family: 'Barlow';
+  font-weight: normal;
+  src: url('@/assets/fonts/Barlow-Regular.woff2') format('woff2'),
+    url('@/assets/fonts/Barlow-Regular.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: medium;
+  src: url('@/assets/fonts/Barlow-Medium.woff2') format('woff2'),
+    url('@/assets/fonts/Barlow-Medium.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: 600;
+  src: url('@/assets/fonts/Barlow-SemiBold.woff2') format('woff2'),
+    url('@/assets/fonts/Barlow-SemiBold.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: bold;
+  src: url('@/assets/fonts/Barlow-Bold.woff2') format('woff2'),
+    url('@/assets/fonts/Barlow-Bold.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: 800;
+  src: url('@/assets/fonts/Barlow-ExtraBold.woff2') format('woff2'),
+    url('@/assets/fonts/Barlow-ExtraBold.ttf') format('truetype');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: 900;
+  src: url('@/assets/fonts/Barlow-Black.woff2') format('woff2'),
+    url('@/assets/fonts/Barlow-Black.ttf') format('truetype');
+}
+
+:root {
+  /* --- Studio Cassette tokens --- */
+  --tape-orange: oklch(64% 0.18 38);
+  --tape-orange-bright: oklch(70% 0.19 38);
+  --tape-orange-soft: oklch(64% 0.18 38 / 0.18);
+  --tape-orange-ink: oklch(96% 0.008 60);
+  /* Dark ink of the orange's own hue — for secondary copy printed on the
+     label. Never use a transparent white here (washed-out gray-on-color). */
+  --tape-orange-ink-dim: oklch(27% 0.06 38);
+
+  --tape-navy: oklch(50% 0.1 240);
+  --tape-navy-soft: oklch(50% 0.1 240 / 0.15);
+
+  --housing-base: oklch(18% 0.006 55);
+  --housing-elev: oklch(22% 0.006 55);
+  --housing-divider: oklch(28% 0.006 55);
+  --housing-hairline: oklch(35% 0.006 55 / 0.5);
+
+  --ink-strong: oklch(95% 0.008 60);
+  --ink-mid: oklch(72% 0.008 55);
+  --ink-soft: oklch(55% 0.008 55);
+  --ink-faint: oklch(38% 0.008 55);
+
+  /* --- Legacy variables remapped so existing components inherit --- */
+  --color-body-bg: var(--housing-base);
+  --color-text: var(--ink-strong);
+  --color-primary: var(--tape-orange);
+  --color-primary-bg: var(--tape-orange-soft);
+  --color-secondary: var(--ink-mid);
+  --color-secondary-bg: var(--housing-elev);
+  --color-navbar-bg: var(--housing-base);
+  --color-primary-bg-for-transparent: oklch(64% 0.18 38 / 0.18);
+  --color-secondary-bg-for-transparent: oklch(35% 0.006 55 / 0.5);
+  --html-overflow-y: overlay;
+
+  /* --- Type --- */
+  --font-sans: 'Barlow', ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', 'Microsoft YaHei',
+    'Source Han Sans SC', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular,
+    Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+
+  /* --- Shell metrics --- */
+  --shell-top: 48px;
+  --shell-bottom: 88px;
+  --shell-pad-x: 10vw;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  /* --- Motion --- */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-fast: 180ms;
+  --motion-base: 240ms;
+  --motion-slow: 320ms;
+}
+
+@media (max-width: 1336px) {
+  :root {
+    --shell-pad-x: 5vw;
+  }
+}
+
+@media (max-width: 768px) {
+  :root {
+    --shell-top: 54px;
+    --shell-bottom: 72px;
+    --shell-pad-x: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+    --motion-slow: 0ms;
+  }
+}

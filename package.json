@@ -1,0 +1,42 @@
+{
+  "name": "oto",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Oto — Standalone desktop music player powered by Tauri v2, Rust native audio, SQLite & yt-dlp.",
+  "author": "EjuneG <ejuneg6@gmail.com>",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "test": "vitest run",
+    "prettier": "npx prettier --write ./src"
+  },
+  "dependencies": {
+    "change-case": "^4.1.2",
+    "color": "^4.2.3",
+    "dayjs": "^1.8.36",
+    "lodash": "^4.17.20",
+    "nprogress": "^0.2.0",
+    "vscode-codicons": "^0.0.17",
+    "vue": "^3.4",
+    "vue-3-slider-component": "^1.0.2",
+    "vue-i18n": "^9.9",
+    "vue-router": "^4.3",
+    "vuex": "^4.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@vitejs/plugin-vue": "^6.0.5",
+    "fast-glob": "^3.3.3",
+    "jsdom": "^29.0.1",
+    "prettier": "2.5.1",
+    "sass": "^1.26.11",
+    "vite": "^8.0.3",
+    "vite-plugin-svg-icons": "^2.0.1",
+    "vitest": "^4.1.2"
+  }
+}
