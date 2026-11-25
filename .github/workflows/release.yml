@@ -1,0 +1,89 @@
+name: Build & Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.0.0)'
+        required: false
+        default: 'v2.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (NSIS)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Bundle yt-dlp.exe for Windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/bin" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "src-tauri/bin/yt-dlp.exe"
+          @'
+          {
+            "bundle": {
+              "resources": {
+                "bin/yt-dlp.exe": "bin/yt-dlp.exe"
+              }
+            }
+          }
+          '@ | Set-Content -Path "src-tauri/tauri.windows.ci.json" -Encoding UTF8
+
+      - name: Build Tauri Windows installer
+        shell: pwsh
+        run: npx tauri build --bundles nsis --config src-tauri/tauri.windows.ci.json
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oto-windows-nsis
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.0.0" }
+          $installers = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*.exe"
+          if (-not $installers) {
+            throw "No NSIS installer found!"
+          }
+          $exists = $true
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $tag $installers.FullName --clobber
+          } else {
+            gh release create $tag $installers.FullName `
+              --title "Oto $tag" `
+              --notes "Standalone Windows installer (NSIS, x64) with bundled yt-dlp.exe."
+          }
