@@ -1,6 +1,6 @@
 {
   "name": "oto",
-  "version": "2.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Oto — Standalone desktop music player powered by Tauri v2, Rust native audio, SQLite & yt-dlp.",
   "author": "EjuneG <ejuneg6@gmail.com>",

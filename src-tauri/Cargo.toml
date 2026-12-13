@@ -1,6 +1,6 @@
 [package]
 name = "oto"
-version = "2.0.0"
+version = "0.1.0"
 description = "Oto — Standalone desktop music player"
 authors = ["EjuneG <ejuneg6@gmail.com>"]
 license = "MIT"
