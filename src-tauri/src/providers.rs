@@ -1,39 +1,198 @@
 use crate::db::{AlbumItem, ArtistItem, Database, TrackInput, BLANK_COVER_URL};
-use crate::ytdlp::{find_ytdlp, resolve_proxy};
+use crate::ytdlp::{find_ytdlp, proxy_epoch, resolve_proxy};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const YTM_CONTEXT: &str = r#"{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20260115.01.00","hl":"en","gl":"US"}}"#;
 const CATALOG_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
+const SEARCH_MEM_CACHE_TTL: Duration = Duration::from_secs(60);
+const SEARCH_MEM_CACHE_MAX: usize = 64;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ClientPoolKey {
+    epoch: u64,
+    proxy: Option<String>,
+    timeout_secs: u64,
+    direct: bool,
+}
+
+static HTTP_CLIENT_POOL: OnceLock<RwLock<HashMap<ClientPoolKey, Client>>> = OnceLock::new();
+static SEARCH_MEM_CACHE: OnceLock<RwLock<HashMap<String, (Value, Instant)>>> = OnceLock::new();
+static SEARCH_IN_FLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Value>>>>> =
+    OnceLock::new();
+static LYRIC_IN_FLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Value>>>>> =
+    OnceLock::new();
 
 pub fn build_client(proxy_uri: Option<&str>) -> Client {
     build_client_with_timeout(proxy_uri, 15)
 }
 
 pub fn build_client_with_timeout(proxy_uri: Option<&str>, timeout_secs: u64) -> Client {
+    let normalized_proxy = proxy_uri
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let epoch = proxy_epoch();
+    let key = ClientPoolKey {
+        epoch,
+        proxy: normalized_proxy.clone(),
+        timeout_secs,
+        direct: false,
+    };
+
+    let pool = HTTP_CLIENT_POOL.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = pool.read() {
+        if let Some(client) = guard.get(&key) {
+            return client.clone();
+        }
+    }
+
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(timeout_secs));
-    if let Some(p) = proxy_uri.filter(|s| !s.trim().is_empty()) {
+        .timeout(Duration::from_secs(timeout_secs))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(ref p) = normalized_proxy {
         if let Ok(proxy) = reqwest::Proxy::all(p) {
             builder = builder.proxy(proxy);
         }
     }
-    builder.build().unwrap_or_else(|_| Client::new())
+    let client = builder.build().unwrap_or_else(|_| Client::new());
+
+    if let Ok(mut guard) = pool.write() {
+        // Evict stale proxy epochs to keep pool bounded
+        guard.retain(|k, _| k.direct || k.epoch == epoch);
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    client
 }
 
 pub fn build_direct_client(timeout_secs: u64) -> Client {
-    Client::builder()
+    let key = ClientPoolKey {
+        epoch: 0,
+        proxy: None,
+        timeout_secs,
+        direct: true,
+    };
+    let pool = HTTP_CLIENT_POOL.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = pool.read() {
+        if let Some(client) = guard.get(&key) {
+            return client.clone();
+        }
+    }
+
+    let client = Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(timeout_secs))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
         .no_proxy()
         .build()
-        .unwrap_or_else(|_| Client::new())
+        .unwrap_or_else(|_| Client::new());
+
+    if let Ok(mut guard) = pool.write() {
+        if guard.len() > 32 {
+            let epoch = proxy_epoch();
+            guard.retain(|k, _| k.direct || k.epoch == epoch);
+        }
+        guard.insert(key, client.clone());
+    }
+    client
+}
+
+fn attach_local_search_results(
+    mut res: Value,
+    local_songs: &[Value],
+    local_albums: &[Value],
+    local_artists: &[Value],
+) -> Value {
+    if let Some(obj) = res.pointer_mut("/result") {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("localSongs".into(), json!(local_songs));
+            map.insert("localAlbums".into(), json!(local_albums));
+            map.insert("localArtists".into(), json!(local_artists));
+        }
+    }
+    res
+}
+
+fn put_search_mem_cache(mem_key: String, val: &Value) {
+    let cache = SEARCH_MEM_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= SEARCH_MEM_CACHE_MAX {
+            guard.retain(|_, (_, ts)| ts.elapsed() < SEARCH_MEM_CACHE_TTL);
+            if guard.len() >= SEARCH_MEM_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(mem_key, (val.clone(), Instant::now()));
+    }
+}
+
+struct InFlightGuard {
+    map: &'static OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Value>>>>>,
+    key: String,
+    tx: Option<watch::Sender<Option<Value>>>,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, val: Value) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(val));
+        }
+        if let Some(m) = self.map.get() {
+            if let Ok(mut g) = m.lock() {
+                g.remove(&self.key);
+            }
+        }
+    }
+}
+
+enum InFlightSlot {
+    Leader(InFlightGuard),
+    Follower(watch::Receiver<Option<Value>>),
+}
+
+fn acquire_inflight(
+    map_lock: &'static OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Value>>>>>,
+    key: String,
+) -> InFlightSlot {
+    let map = map_lock.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(rx) = guard.get(&key) {
+        InFlightSlot::Follower(rx.clone())
+    } else {
+        let (tx, rx) = watch::channel(None);
+        guard.insert(key.clone(), rx);
+        InFlightSlot::Leader(InFlightGuard {
+            map: map_lock,
+            key,
+            tx: Some(tx),
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(m) = self.map.get() {
+            if let Ok(mut g) = m.lock() {
+                g.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Multi-source search router:
@@ -90,6 +249,23 @@ pub async fn search_catalog(
     let (local_songs, local_albums, local_artists) = db.search_local(kw);
 
     let cache_key = format!("catalog:search:{}", kw.to_lowercase());
+    let mem_key = format!("{}::{}", db.base_dir.to_string_lossy(), cache_key);
+
+    // 0. Hot in-memory short-TTL cache (skips SQLite JSON deserialization)
+    let mem_cache = SEARCH_MEM_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = mem_cache.read() {
+        if let Some((cached, ts)) = guard.get(&mem_key) {
+            if ts.elapsed() < SEARCH_MEM_CACHE_TTL {
+                return attach_local_search_results(
+                    cached.clone(),
+                    &local_songs,
+                    &local_albums,
+                    &local_artists,
+                );
+            }
+        }
+    }
+
     if let Some(cached) = db.get_catalog_cache(&cache_key, CATALOG_CACHE_TTL_MS) {
         let has_songs = cached
             .pointer("/result/songs")
@@ -97,54 +273,85 @@ pub async fn search_catalog(
             .map(|a| !a.is_empty())
             .unwrap_or(false);
         if has_songs {
-            let mut res = cached;
-            if let Some(obj) = res.pointer_mut("/result") {
-                if let Some(map) = obj.as_object_mut() {
-                    map.insert("localSongs".into(), json!(local_songs));
-                    map.insert("localAlbums".into(), json!(local_albums));
-                    map.insert("localArtists".into(), json!(local_artists));
+            put_search_mem_cache(mem_key, &cached);
+            return attach_local_search_results(
+                cached,
+                &local_songs,
+                &local_albums,
+                &local_artists,
+            );
+        }
+    }
+
+    // Singleflight deduplication for concurrent identical catalog searches
+    match acquire_inflight(&SEARCH_IN_FLIGHT, mem_key.clone()) {
+        InFlightSlot::Leader(inflight_guard) => {
+            let proxy = resolve_proxy(None).await;
+            let client = build_client(proxy.as_deref());
+
+            // 1. Try YouTube Music Innertube search
+            let remote_res = if let Some(ytm_res) = search_ytm_innertube(db, &client, kw).await {
+                db.set_catalog_cache(&cache_key, &ytm_res);
+                put_search_mem_cache(mem_key, &ytm_res);
+                ytm_res
+            } else {
+                // 2. Fallback to Apple iTunes Search API
+                let itunes_res = search_itunes_catalog(db, &client, kw).await;
+                let itunes_has_songs = itunes_res
+                    .pointer("/result/songs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                if itunes_has_songs {
+                    db.set_catalog_cache(&cache_key, &itunes_res);
+                    put_search_mem_cache(mem_key, &itunes_res);
+                }
+                itunes_res
+            };
+
+            inflight_guard.finish(remote_res.clone());
+            return attach_local_search_results(
+                remote_res,
+                &local_songs,
+                &local_albums,
+                &local_artists,
+            );
+        }
+        InFlightSlot::Follower(mut rx) => {
+            if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                if let Some(remote_res) = rx.borrow().clone() {
+                    return attach_local_search_results(
+                        remote_res,
+                        &local_songs,
+                        &local_albums,
+                        &local_artists,
+                    );
                 }
             }
-            return res;
         }
     }
 
+    // Fallback if leader task was dropped unexpectedly
     let proxy = resolve_proxy(None).await;
     let client = build_client(proxy.as_deref());
-
-    // 1. Try YouTube Music Innertube search
-    if let Some(ytm_res) = search_ytm_innertube(db, &client, kw).await {
+    let remote_res = if let Some(ytm_res) = search_ytm_innertube(db, &client, kw).await {
         db.set_catalog_cache(&cache_key, &ytm_res);
-        let mut final_res = ytm_res;
-        if let Some(obj) = final_res.pointer_mut("/result") {
-            if let Some(map) = obj.as_object_mut() {
-                map.insert("localSongs".into(), json!(local_songs));
-                map.insert("localAlbums".into(), json!(local_albums));
-                map.insert("localArtists".into(), json!(local_artists));
-            }
+        put_search_mem_cache(mem_key, &ytm_res);
+        ytm_res
+    } else {
+        let itunes_res = search_itunes_catalog(db, &client, kw).await;
+        let itunes_has_songs = itunes_res
+            .pointer("/result/songs")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if itunes_has_songs {
+            db.set_catalog_cache(&cache_key, &itunes_res);
+            put_search_mem_cache(mem_key, &itunes_res);
         }
-        return final_res;
-    }
-
-    // 2. Fallback to Apple iTunes Search API
-    let itunes_res = search_itunes_catalog(db, &client, kw).await;
-    let itunes_has_songs = itunes_res
-        .pointer("/result/songs")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false);
-    if itunes_has_songs {
-        db.set_catalog_cache(&cache_key, &itunes_res);
-    }
-    let mut final_res = itunes_res;
-    if let Some(obj) = final_res.pointer_mut("/result") {
-        if let Some(map) = obj.as_object_mut() {
-            map.insert("localSongs".into(), json!(local_songs));
-            map.insert("localAlbums".into(), json!(local_albums));
-            map.insert("localArtists".into(), json!(local_artists));
-        }
-    }
-    final_res
+        itunes_res
+    };
+    attach_local_search_results(remote_res, &local_songs, &local_albums, &local_artists)
 }
 
 const YTM_PARAMS_SONGS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
@@ -170,6 +377,49 @@ async fn ytm_post_search(client: &Client, kw: &str, params: Option<&str>) -> Opt
         .await
         .ok()?;
     resp.json::<Value>().await.ok()
+}
+
+fn find_first_ytm_video_id(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(vid) = map.get("videoId").and_then(|x| x.as_str()) {
+                let trimmed = vid.trim();
+                if trimmed.len() == 11
+                    && trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Some(trimmed.to_string());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_first_ytm_video_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_first_ytm_video_id(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Lightweight YTM Innertube song lookup returning the first matching 11-char YouTube `videoId`.
+/// Used by C3 `stream_resolver` to fast-path legacy `ncm` / `itunes` tracks without `yt-dlp ytsearch1:`.
+pub(crate) async fn search_ytm_first_video_id(client: &Client, query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let payload = ytm_post_search(client, q, Some(YTM_PARAMS_SONGS)).await?;
+    find_first_ytm_video_id(&payload)
 }
 
 fn upgrade_ytm_thumb(url: &str) -> String {
@@ -1592,87 +1842,163 @@ pub async fn fetch_lyrics(db: &Database, num_id: i64) -> Value {
         search_titles.push(core_title.clone());
     }
 
+    let lyric_sf_key = format!("{}::lyric:{}", db.base_dir.to_string_lossy(), num_id);
+    match acquire_inflight(&LYRIC_IN_FLIGHT, lyric_sf_key) {
+        InFlightSlot::Leader(inflight_guard) => {
+            let result = fetch_lyrics_uncached(
+                db,
+                num_id,
+                raw_title,
+                raw_album,
+                track_no,
+                duration_ms,
+                &clean_title,
+                &core_title,
+                &clean_artist,
+                &search_titles,
+                plain_fallback,
+            )
+            .await;
+            inflight_guard.finish(result.clone());
+            return result;
+        }
+        InFlightSlot::Follower(mut rx) => {
+            if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+            }
+        }
+    }
+
+    fetch_lyrics_uncached(
+        db,
+        num_id,
+        raw_title,
+        raw_album,
+        track_no,
+        duration_ms,
+        &clean_title,
+        &core_title,
+        &clean_artist,
+        &search_titles,
+        plain_fallback,
+    )
+    .await
+}
+
+async fn fetch_lyrics_uncached(
+    db: &Database,
+    num_id: i64,
+    raw_title: &str,
+    raw_album: &str,
+    track_no: i64,
+    duration_ms: i64,
+    clean_title: &str,
+    core_title: &str,
+    clean_artist: &str,
+    search_titles: &[String],
+    mut plain_fallback: Option<(String, String)>,
+) -> Value {
     let direct_client = build_direct_client(5);
     let proxy_uri = resolve_proxy(None).await;
     let proxy_client = proxy_uri
         .as_deref()
         .map(|p| build_client_with_timeout(Some(p), 5));
 
-    // 1. LRCLIB (Synced pass, plus record valid plain fallback; short-circuit second query on network failure)
-    for q_title in &search_titles {
-        let (synced_opt, plain_opt, net_ok) = fetch_lrclib_candidates(
-            &direct_client,
-            proxy_client.as_ref(),
-            q_title,
-            &clean_title,
-            &core_title,
-            &clean_artist,
-            duration_ms,
-        )
-        .await;
-
-        if let Some(synced) = synced_opt {
-            db.save_lyrics(num_id, &synced, "");
-            return format_lyric_response(&synced, "");
-        }
-        if plain_fallback.is_none() {
-            if let Some(plain) = plain_opt {
-                plain_fallback = Some((plain, String::new()));
+    // 1-3. Run LRCLIB, QQ Music, and Kugou concurrently, preserving strict priority order (LRCLIB -> QQ -> Kugou)
+    let lrclib_fut = async {
+        let mut lrc_plain: Option<(String, String)> = None;
+        for q_title in search_titles {
+            let (synced_opt, plain_opt, net_ok) = fetch_lrclib_candidates(
+                &direct_client,
+                proxy_client.as_ref(),
+                q_title,
+                clean_title,
+                core_title,
+                clean_artist,
+                duration_ms,
+            )
+            .await;
+            if let Some(synced) = synced_opt {
+                return (Some((synced, String::new())), lrc_plain);
+            }
+            if lrc_plain.is_none() {
+                if let Some(plain) = plain_opt {
+                    lrc_plain = Some((plain, String::new()));
+                }
+            }
+            if !net_ok {
+                break;
             }
         }
-        if !net_ok {
-            break;
+        (None, lrc_plain)
+    };
+
+    let qq_fut = async {
+        let mut qq_plain: Option<(String, String)> = None;
+        for q_title in search_titles {
+            if let Some((lrc, tlyric)) = fetch_qq_synced_lyrics(
+                &direct_client,
+                proxy_client.as_ref(),
+                q_title,
+                clean_title,
+                core_title,
+                clean_artist,
+                duration_ms,
+                &mut qq_plain,
+            )
+            .await
+            {
+                return (Some((lrc, tlyric)), qq_plain);
+            }
         }
+        (None, qq_plain)
+    };
+
+    let kugou_fut = async {
+        let mut kg_plain: Option<(String, String)> = None;
+        for q_title in search_titles {
+            if let Some(lrc) = fetch_kugou_synced_lyrics(
+                &direct_client,
+                proxy_client.as_ref(),
+                q_title,
+                clean_title,
+                core_title,
+                clean_artist,
+                duration_ms,
+                &mut kg_plain,
+            )
+            .await
+            {
+                return (Some((lrc, String::new())), kg_plain);
+            }
+        }
+        (None, kg_plain)
+    };
+
+    let ((lrc_synced, lrc_plain), (qq_synced, qq_plain), (kg_synced, kg_plain)) =
+        tokio::join!(lrclib_fut, qq_fut, kugou_fut);
+
+    if let Some((lrc, tlyric)) = lrc_synced.or(qq_synced).or(kg_synced) {
+        db.save_lyrics(num_id, &lrc, &tlyric);
+        return format_lyric_response(&lrc, &tlyric);
     }
 
-    // 2. QQ Music public headless lyric endpoint (supports synced LRC + bilingual translation)
-    for q_title in &search_titles {
-        if let Some((lrc, tlyric)) = fetch_qq_synced_lyrics(
-            &direct_client,
-            proxy_client.as_ref(),
-            q_title,
-            &clean_title,
-            &core_title,
-            &clean_artist,
-            duration_ms,
-            &mut plain_fallback,
-        )
-        .await
-        {
-            db.save_lyrics(num_id, &lrc, &tlyric);
-            return format_lyric_response(&lrc, &tlyric);
-        }
-    }
-
-    // 3. Kugou public headless LRC endpoint
-    for q_title in &search_titles {
-        if let Some(lrc) = fetch_kugou_synced_lyrics(
-            &direct_client,
-            proxy_client.as_ref(),
-            q_title,
-            &clean_title,
-            &core_title,
-            &clean_artist,
-            duration_ms,
-            &mut plain_fallback,
-        )
-        .await
-        {
-            db.save_lyrics(num_id, &lrc, "");
-            return format_lyric_response(&lrc, "");
-        }
+    if plain_fallback.is_none() {
+        plain_fallback = lrc_plain.or(qq_plain).or(kg_plain);
     }
 
     // 3.5 Cross-language resolution for overseas English-localized Chinese releases
     //     (e.g. YouTube Music "Trap Jacky Cheung (feat. KIV)" -> "陷阱张学友 (feat. KIV)")
-    if !contains_cjk(&clean_title) && !clean_artist.is_empty() {
+    if !contains_cjk(clean_title) && !clean_artist.is_empty() {
         // Layer A: Apple iTunes global trackId -> CN storefront localized CJK title lookup
         if let Some(cjk_title) = resolve_cjk_title_via_itunes(
             &direct_client,
             proxy_client.as_ref(),
-            &clean_title,
-            &core_title,
-            &clean_artist,
+            clean_title,
+            core_title,
+            clean_artist,
             duration_ms,
         )
         .await
@@ -1683,40 +2009,55 @@ pub async fn fetch_lyrics(db: &Database, num_id: i64) -> Value {
                 cjk_queries.push(cjk_core.clone());
             }
 
-            for q_title in &cjk_queries {
-                if let Some((lrc, tlyric)) = fetch_qq_synced_lyrics(
-                    &direct_client,
-                    proxy_client.as_ref(),
-                    q_title,
-                    &cjk_title,
-                    &cjk_core,
-                    &clean_artist,
-                    duration_ms,
-                    &mut plain_fallback,
-                )
-                .await
-                {
-                    db.save_lyrics(num_id, &lrc, &tlyric);
-                    return format_lyric_response(&lrc, &tlyric);
+            let qq_cjk_fut = async {
+                let mut fb: Option<(String, String)> = None;
+                for q_title in &cjk_queries {
+                    if let Some((lrc, tlyric)) = fetch_qq_synced_lyrics(
+                        &direct_client,
+                        proxy_client.as_ref(),
+                        q_title,
+                        &cjk_title,
+                        &cjk_core,
+                        clean_artist,
+                        duration_ms,
+                        &mut fb,
+                    )
+                    .await
+                    {
+                        return (Some((lrc, tlyric)), fb);
+                    }
                 }
-            }
+                (None, fb)
+            };
 
-            for q_title in &cjk_queries {
-                if let Some(lrc) = fetch_kugou_synced_lyrics(
-                    &direct_client,
-                    proxy_client.as_ref(),
-                    q_title,
-                    &cjk_title,
-                    &cjk_core,
-                    &clean_artist,
-                    duration_ms,
-                    &mut plain_fallback,
-                )
-                .await
-                {
-                    db.save_lyrics(num_id, &lrc, "");
-                    return format_lyric_response(&lrc, "");
+            let kg_cjk_fut = async {
+                let mut fb: Option<(String, String)> = None;
+                for q_title in &cjk_queries {
+                    if let Some(lrc) = fetch_kugou_synced_lyrics(
+                        &direct_client,
+                        proxy_client.as_ref(),
+                        q_title,
+                        &cjk_title,
+                        &cjk_core,
+                        clean_artist,
+                        duration_ms,
+                        &mut fb,
+                    )
+                    .await
+                    {
+                        return (Some((lrc, String::new())), fb);
+                    }
                 }
+                (None, fb)
+            };
+
+            let ((qq_res, qq_fb), (kg_res, kg_fb)) = tokio::join!(qq_cjk_fut, kg_cjk_fut);
+            if let Some((lrc, tlyric)) = qq_res.or(kg_res) {
+                db.save_lyrics(num_id, &lrc, &tlyric);
+                return format_lyric_response(&lrc, &tlyric);
+            }
+            if plain_fallback.is_none() {
+                plain_fallback = qq_fb.or(kg_fb);
             }
         }
 
@@ -1726,8 +2067,8 @@ pub async fn fetch_lyrics(db: &Database, num_id: i64) -> Value {
             &direct_client,
             proxy_client.as_ref(),
             raw_title,
-            &clean_title,
-            &clean_artist,
+            clean_title,
+            clean_artist,
             raw_album,
             duration_ms,
             track_no,
@@ -2914,7 +3255,13 @@ async fn search_youtube_direct(db: &Database, keywords: &str, limit: usize) -> V
     args.push("--".to_string());
     args.push(query);
 
-    let Ok(output) = Command::new(&ytdlp_exe)
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(&ytdlp_exe);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+    let Ok(output) = cmd
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

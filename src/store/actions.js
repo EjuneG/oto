@@ -16,6 +16,17 @@ import {
 
 const PLAY_HISTORY_TTL = 60_000;
 let lastPlayHistoryFetch = 0;
+let playHistoryInFlight = null;
+
+function mapPlayHistoryEntries(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(item => item && item.song)
+    .map(item => ({
+      ...item.song,
+      playCount: item.playCount,
+    }));
+}
 
 export default {
   showToast({ state, commit }, text) {
@@ -162,34 +173,36 @@ export default {
       return { folders: [], tracks: [] };
     }
   },
-  fetchPlayHistory: ({ state, commit }) => {
+  fetchPlayHistory: ({ state, commit }, options = {}) => {
     if (!isAccountLoggedIn()) return Promise.resolve();
-    if (Date.now() - lastPlayHistoryFetch < PLAY_HISTORY_TTL) {
+    const force = Boolean(options?.force);
+    if (!force && Date.now() - lastPlayHistoryFetch < PLAY_HISTORY_TTL) {
       return Promise.resolve();
     }
-    return Promise.all([
-      userPlayHistory({ uid: state.data.user?.userId, type: 0 }),
-      userPlayHistory({ uid: state.data.user?.userId, type: 1 }),
-    ]).then(result => {
-      const data = {};
-      const dataType = { 0: 'allData', 1: 'weekData' };
-      if (result[0] && result[1]) {
-        for (let i = 0; i < result.length; i++) {
-          const list = result[i]?.[dataType[i]] || [];
-          const songData = list.map(item => {
-            const song = item.song;
-            song.playCount = item.playCount;
-            return song;
-          });
-          data[[dataType[i]]] = songData;
-        }
+    if (playHistoryInFlight) {
+      return playHistoryInFlight;
+    }
+    // 独立版后端 `/user/record` 单次请求即同时返回 allData 与 weekData，
+    // 避免重复发 type=0/type=1 两次请求；并发调用复用同一 in-flight Promise。
+    const uid = state.data.user?.userId;
+    playHistoryInFlight = userPlayHistory({ uid, type: 0 })
+      .then(res => {
+        if (!res) return;
+        const allList = res.allData || [];
+        const weekList = Array.isArray(res.weekData) ? res.weekData : allList;
         commit('updateLikedXXX', {
           name: 'playHistory',
-          data: data,
+          data: {
+            allData: mapPlayHistoryEntries(allList),
+            weekData: mapPlayHistoryEntries(weekList),
+          },
         });
         lastPlayHistoryFetch = Date.now();
-      }
-    });
+      })
+      .finally(() => {
+        playHistoryInFlight = null;
+      });
+    return playHistoryInFlight;
   },
   fetchUserProfile: ({ commit }) => {
     if (!isAccountLoggedIn()) return;

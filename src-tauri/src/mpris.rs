@@ -1,13 +1,23 @@
 use crate::covers::CoverFetcher;
 use crate::db::{to_num_id, Database};
+#[cfg(target_os = "linux")]
 use crate::mini_window;
+#[cfg(target_os = "linux")]
 use crate::AppState;
-use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
+use serde_json::json;
+use serde_json::Value;
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+#[cfg(target_os = "linux")]
+use tauri::{Emitter, Manager};
+use tauri::AppHandle;
 
 #[cfg(target_os = "linux")]
 use dbus::arg::{PropMap, RefArg, Variant};
@@ -20,12 +30,18 @@ use dbus::message::{Message, MessageType, SignalArgs};
 #[cfg(target_os = "linux")]
 use dbus::strings::{ErrorName, Interface, Member, Path as DbusPath};
 
+#[cfg(target_os = "linux")]
 const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
+#[cfg(target_os = "linux")]
 const MPRIS_ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
+#[cfg(target_os = "linux")]
 const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+#[cfg(target_os = "linux")]
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+#[cfg(target_os = "linux")]
 const DBUS_INTROSPECT_IFACE: &str = "org.freedesktop.DBus.Introspectable";
 
+#[cfg(target_os = "linux")]
 const MPRIS_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
 "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>

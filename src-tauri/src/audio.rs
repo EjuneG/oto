@@ -1,16 +1,19 @@
+use crate::streaming::{get_stream_session, ProgressiveStreamSource, StreamSession, STREAM_URI_PREFIX};
+use rodio::source::SeekError;
 use rodio::{OutputStream, Sink, Source};
 use serde_json::json;
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
@@ -19,13 +22,13 @@ use tauri::{AppHandle, Emitter};
 
 const MAX_DECODE_RETRIES: usize = 8;
 
-/// Direct Symphonia-backed `rodio::Source` built over `std::fs::File`.
+/// Direct Symphonia-backed `rodio::Source` supporting both seekable `std::fs::File`
+/// and non-seekable progressive write-through `ProgressiveStreamSource`.
 ///
-/// Unlike `rodio::Decoder`, which wraps readers in `ReadSeekSource` with `byte_len() -> None`
-/// and panics with `unreachable!("Seek errors should not occur during initialization")` on
-/// `.m4a` (ISOMP4) files whose `moov` atom is at the end of the file, passing `File` directly
-/// preserves `MediaSource::byte_len() -> Some(file_len)` so forward seeking to `moov` and
-/// scrubbing work reliably without ever panicking.
+/// - For local/archived files (`File`), preserves `MediaSource::byte_len() -> Some(file_len)`
+///   so forward seeking to `moov` and in-place `Sink::try_seek` work reliably without panicking.
+/// - For `otostream://` progressive streams (`is_seekable() == false`), `IsoMp4Reader` stops
+///   after `ftyp+moov+sidx` (4-8 KiB) and decodes the first PCM frame in ~2-3 ms.
 pub struct SymphoniaSource {
     decoder: Box<dyn Decoder>,
     format: Box<dyn FormatReader>,
@@ -34,15 +37,20 @@ pub struct SymphoniaSource {
     buffer: SampleBuffer<f32>,
     current_frame_offset: usize,
     spec: SignalSpec,
+    seekable: bool,
 }
 
 impl SymphoniaSource {
-    pub fn try_from_path(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("Failed to open {:?}: {}", path, e))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    pub fn try_from_media_source(
+        source: Box<dyn MediaSource>,
+        ext_hint: Option<&str>,
+        duration_hint: Option<Duration>,
+    ) -> Result<Self, String> {
+        let seekable = source.is_seekable();
+        let mss = MediaSourceStream::new(source, Default::default());
 
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(ext) = ext_hint.filter(|e| !e.is_empty()) {
             hint.with_extension(ext);
         }
 
@@ -70,13 +78,15 @@ impl SymphoniaSource {
 
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
-        let total_duration = codec_params
+        let container_duration = codec_params
             .time_base
             .zip(codec_params.n_frames)
             .map(|(base, frames)| {
                 let t = base.calc_time(frames);
                 Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac)
-            });
+            })
+            .filter(|d| !d.is_zero());
+        let total_duration = container_duration.or(duration_hint);
 
         let mut decoder = get_codecs()
             .make(&codec_params, &DecoderOptions::default())
@@ -118,10 +128,52 @@ impl SymphoniaSource {
             buffer,
             current_frame_offset: 0,
             spec,
+            seekable,
         })
     }
 
+    pub fn try_from_path(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("Failed to open {:?}: {}", path, e))?;
+        let ext = path.extension().and_then(|e| e.to_str());
+        Self::try_from_media_source(Box::new(file), ext, None)
+    }
+
+    /// Open either a local file path or an active `otostream://<stream_id>` progressive stream.
+    /// Returns `(source, resolved_local_path, optional_active_stream_session)`.
+    pub fn try_from_path_or_stream(
+        path: &Path,
+    ) -> Result<(Self, Option<PathBuf>, Option<Arc<StreamSession>>), String> {
+        let path_str = path.to_string_lossy();
+        if let Some(stream_id) = path_str.strip_prefix(STREAM_URI_PREFIX) {
+            let session = get_stream_session(stream_id)
+                .ok_or_else(|| format!("Active stream session not found: {}", stream_id))?;
+
+            // If background download already finished, upgrade immediately to native seekable File!
+            if let Some(local_path) = session.completed_local_path() {
+                let src = Self::try_from_path(&local_path)?;
+                return Ok((src, Some(local_path), None));
+            }
+
+            let dur_ms = session.duration_ms.load(Ordering::Acquire);
+            let dur_hint = if dur_ms > 0 {
+                Some(Duration::from_millis(dur_ms as u64))
+            } else {
+                None
+            };
+            let progressive = ProgressiveStreamSource::open(session.clone())?;
+            let src =
+                Self::try_from_media_source(Box::new(progressive), Some(&session.ext), dur_hint)?;
+            return Ok((src, None, Some(session)));
+        }
+
+        let src = Self::try_from_path(path)?;
+        Ok((src, Some(path.to_path_buf()), None))
+    }
+
     pub fn seek_to(&mut self, target: Duration) -> Result<(), String> {
+        if !self.seekable {
+            return Err("Stream source is not seekable yet".into());
+        }
         let secs = target.as_secs();
         let frac = target.subsec_nanos() as f64 / 1_000_000_000.0;
         let res = self.format.seek(
@@ -191,7 +243,11 @@ impl Iterator for SymphoniaSource {
 impl Source for SymphoniaSource {
     #[inline]
     fn current_frame_len(&self) -> Option<usize> {
-        let remaining = self.buffer.samples().len().saturating_sub(self.current_frame_offset);
+        let remaining = self
+            .buffer
+            .samples()
+            .len()
+            .saturating_sub(self.current_frame_offset);
         Some(remaining)
     }
 
@@ -209,6 +265,18 @@ impl Source for SymphoniaSource {
     fn total_duration(&self) -> Option<Duration> {
         self.total_duration
     }
+
+    #[inline]
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        if !self.seekable {
+            return Err(SeekError::NotSupported {
+                underlying_source: "ProgressiveStreamSource",
+            });
+        }
+        self.seek_to(pos).map_err(|_| SeekError::NotSupported {
+            underlying_source: "SymphoniaSource",
+        })
+    }
 }
 
 pub enum AudioCommand {
@@ -223,6 +291,14 @@ pub enum AudioCommand {
     Stop,
     Seek(f64),
     SetVolume(f32),
+    /// Internal completion callback for deferred seeks issued during the brief (<1s) streaming window.
+    FinishPendingSeek {
+        load_gen: u64,
+        seek_gen: u64,
+        path: PathBuf,
+        target: f64,
+        autoplay: bool,
+    },
 }
 
 pub struct AudioEngine {
@@ -232,11 +308,12 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(app: AppHandle) -> Self {
         let (tx, rx) = mpsc::channel::<AudioCommand>();
+        let worker_tx = tx.clone();
 
         std::thread::Builder::new()
             .name("oto-audio-engine".into())
             .spawn(move || {
-                audio_worker_loop(app, rx);
+                audio_worker_loop(app, rx, worker_tx);
             })
             .expect("failed to spawn oto-audio-engine thread");
 
@@ -256,22 +333,34 @@ impl AudioEngine {
             volume,
             reply: Some(reply_tx),
         })?;
-        match reply_rx.recv_timeout(Duration::from_secs(5)) {
+        match reply_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(res) => res,
             Err(e) => Err(format!("Audio engine load timeout: {}", e)),
         }
     }
 }
 
-fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
+fn current_playback_position(sink: &Sink, seek_offset_secs: f64) -> f64 {
+    seek_offset_secs + sink.get_pos().as_secs_f64()
+}
+
+fn audio_worker_loop(
+    app: AppHandle,
+    rx: mpsc::Receiver<AudioCommand>,
+    self_tx: Sender<AudioCommand>,
+) {
     let mut stream_pair = OutputStream::try_default().ok();
     let mut sink: Option<Sink> = None;
     let mut current_path: Option<PathBuf> = None;
+    let mut current_stream: Option<Arc<StreamSession>> = None;
     let mut volume: f32 = 1.0;
 
-    // Position tracking
-    let mut base_pos_secs: f64 = 0.0;
-    let mut play_started_at: Option<Instant> = None;
+    // Position & generation tracking:
+    // `seek_offset_secs + sink.get_pos()` tracks real decoded samples, preventing progress bar drift
+    // during network buffering stalls.
+    let mut seek_offset_secs: f64 = 0.0;
+    let mut load_gen: u64 = 0;
+    let mut seek_gen: u64 = 0;
     let mut has_active_track = false;
     let mut last_tick = Instant::now();
 
@@ -286,6 +375,9 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
                         reply,
                     } => {
                         volume = vol.clamp(0.0, 1.0);
+                        load_gen = load_gen.wrapping_add(1);
+                        seek_gen = seek_gen.wrapping_add(1);
+
                         if stream_pair.is_none() {
                             stream_pair = OutputStream::try_default().ok();
                         }
@@ -302,18 +394,17 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
                             old.stop();
                         }
 
-                        match SymphoniaSource::try_from_path(&path) {
-                            Ok(source) => match Sink::try_new(handle) {
+                        match SymphoniaSource::try_from_path_or_stream(&path) {
+                            Ok((source, local_path, active_stream)) => match Sink::try_new(handle) {
                                 Ok(new_sink) => {
                                     new_sink.set_volume(volume);
                                     if !autoplay {
                                         new_sink.pause();
                                     }
                                     new_sink.append(source);
-                                    current_path = Some(path);
-                                    base_pos_secs = 0.0;
-                                    play_started_at =
-                                        if autoplay { Some(Instant::now()) } else { None };
+                                    current_path = local_path;
+                                    current_stream = active_stream;
+                                    seek_offset_secs = 0.0;
                                     has_active_track = true;
                                     sink = Some(new_sink);
 
@@ -348,14 +439,8 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
                         if let Some(ref s) = sink {
                             if s.is_paused() {
                                 s.play();
-                                if play_started_at.is_none() {
-                                    play_started_at = Some(Instant::now());
-                                }
                             }
-                            let pos = base_pos_secs
-                                + play_started_at
-                                    .map(|t| t.elapsed().as_secs_f64())
-                                    .unwrap_or(0.0);
+                            let pos = current_playback_position(s, seek_offset_secs);
                             let _ = app.emit(
                                 "audio:state",
                                 json!({
@@ -369,26 +454,26 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
                         if let Some(ref s) = sink {
                             if !s.is_paused() {
                                 s.pause();
-                                if let Some(started) = play_started_at.take() {
-                                    base_pos_secs += started.elapsed().as_secs_f64();
-                                }
                             }
+                            let pos = current_playback_position(s, seek_offset_secs);
                             let _ = app.emit(
                                 "audio:state",
                                 json!({
-                                    "position": base_pos_secs,
+                                    "position": pos,
                                     "playing": false
                                 }),
                             );
                         }
                     }
                     AudioCommand::Stop => {
+                        load_gen = load_gen.wrapping_add(1);
+                        seek_gen = seek_gen.wrapping_add(1);
                         if let Some(old) = sink.take() {
                             old.stop();
                         }
+                        current_stream = None;
                         has_active_track = false;
-                        play_started_at = None;
-                        base_pos_secs = 0.0;
+                        seek_offset_secs = 0.0;
                     }
                     AudioCommand::SetVolume(vol) => {
                         volume = vol.clamp(0.0, 1.0);
@@ -398,13 +483,137 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
                     }
                     AudioCommand::Seek(target_secs) => {
                         let target = target_secs.max(0.0);
+                        let target_dur = Duration::from_secs_f64(target);
                         let was_playing = sink.as_ref().map(|s| !s.is_paused()).unwrap_or(false);
+                        seek_gen = seek_gen.wrapping_add(1);
 
+                        // 1. If playing a progressive stream, check if background download already completed
+                        if current_path.is_none() {
+                            if let Some(ref session) = current_stream {
+                                if let Some(done_path) = session.completed_local_path() {
+                                    // Seamlessly upgrade to local seekable file (1.5ms), then all future seeks are 0.3ms in-place!
+                                    if let Some((_, ref handle)) = stream_pair {
+                                        if let Ok(mut source) =
+                                            SymphoniaSource::try_from_path(&done_path)
+                                        {
+                                            if source.seek_to(target_dur).is_ok() {
+                                                if let Some(old) = sink.take() {
+                                                    old.stop();
+                                                }
+                                                if let Ok(new_sink) = Sink::try_new(handle) {
+                                                    new_sink.set_volume(volume);
+                                                    if !was_playing {
+                                                        new_sink.pause();
+                                                    }
+                                                    new_sink.append(source);
+                                                    sink = Some(new_sink);
+                                                    current_path = Some(done_path);
+                                                    current_stream = None;
+                                                    seek_offset_secs = target;
+                                                    let _ = app.emit(
+                                                        "audio:state",
+                                                        json!({
+                                                            "position": target,
+                                                            "playing": was_playing
+                                                        }),
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if target < 1.0 {
+                                    // Instant restart from 0s during initial streaming window
+                                    if let Some((_, ref handle)) = stream_pair {
+                                        if let Ok(prog) =
+                                            ProgressiveStreamSource::open(session.clone())
+                                        {
+                                            let dur_ms =
+                                                session.duration_ms.load(Ordering::Acquire);
+                                            let dur_hint = if dur_ms > 0 {
+                                                Some(Duration::from_millis(dur_ms as u64))
+                                            } else {
+                                                None
+                                            };
+                                            if let Ok(source) =
+                                                SymphoniaSource::try_from_media_source(
+                                                    Box::new(prog),
+                                                    Some(&session.ext),
+                                                    dur_hint,
+                                                )
+                                            {
+                                                if let Some(old) = sink.take() {
+                                                    old.stop();
+                                                }
+                                                if let Ok(new_sink) = Sink::try_new(handle) {
+                                                    new_sink.set_volume(volume);
+                                                    if !was_playing {
+                                                        new_sink.pause();
+                                                    }
+                                                    new_sink.append(source);
+                                                    sink = Some(new_sink);
+                                                    seek_offset_secs = 0.0;
+                                                    let _ = app.emit(
+                                                        "audio:state",
+                                                        json!({
+                                                            "position": 0.0,
+                                                            "playing": was_playing
+                                                        }),
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Still downloading (<1s window): wait off-thread without blocking audio loop
+                                    let wait_session = session.clone();
+                                    let tx_back = self_tx.clone();
+                                    let cur_load_gen = load_gen;
+                                    let cur_seek_gen = seek_gen;
+                                    std::thread::spawn(move || {
+                                        if let Some(done_path) = wait_session
+                                            .wait_for_complete_path_blocking(Duration::from_secs(
+                                                20,
+                                            ))
+                                        {
+                                            let _ = tx_back.send(AudioCommand::FinishPendingSeek {
+                                                load_gen: cur_load_gen,
+                                                seek_gen: cur_seek_gen,
+                                                path: done_path,
+                                                target,
+                                                autoplay: was_playing,
+                                            });
+                                        }
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+
+                        // 2. Local / archived file: fast in-place `Sink::try_seek` (0.3ms, zero sink rebuild)
+                        if current_path.is_some() && was_playing {
+                            if let Some(ref s) = sink {
+                                if s.try_seek(target_dur).is_ok() {
+                                    // rodio's TrackPosition resets its internal position to `target_dur`
+                                    seek_offset_secs = 0.0;
+                                    let _ = app.emit(
+                                        "audio:state",
+                                        json!({
+                                            "position": target,
+                                            "playing": true
+                                        }),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
+                        // 3. Fallback (or paused state): reopen local file + seek_to + fresh Sink
                         if let (Some(ref path), Some((_, ref handle))) =
                             (&current_path, &stream_pair)
                         {
                             if let Ok(mut source) = SymphoniaSource::try_from_path(path) {
-                                let target_dur = Duration::from_secs_f64(target);
                                 if source.seek_to(target_dur).is_ok() {
                                     if let Some(old) = sink.take() {
                                         old.stop();
@@ -416,17 +625,50 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
                                         }
                                         new_sink.append(source);
                                         sink = Some(new_sink);
-                                        base_pos_secs = target;
-                                        play_started_at = if was_playing {
-                                            Some(Instant::now())
-                                        } else {
-                                            None
-                                        };
+                                        seek_offset_secs = target;
                                         let _ = app.emit(
                                             "audio:state",
                                             json!({
                                                 "position": target,
                                                 "playing": was_playing
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    AudioCommand::FinishPendingSeek {
+                        load_gen: req_load_gen,
+                        seek_gen: req_seek_gen,
+                        path,
+                        target,
+                        autoplay,
+                    } => {
+                        if req_load_gen != load_gen || req_seek_gen != seek_gen {
+                            return; // Superseded by track switch or newer seek
+                        }
+                        if let Some((_, ref handle)) = stream_pair {
+                            if let Ok(mut source) = SymphoniaSource::try_from_path(&path) {
+                                if source.seek_to(Duration::from_secs_f64(target)).is_ok() {
+                                    if let Some(old) = sink.take() {
+                                        old.stop();
+                                    }
+                                    if let Ok(new_sink) = Sink::try_new(handle) {
+                                        new_sink.set_volume(volume);
+                                        if !autoplay {
+                                            new_sink.pause();
+                                        }
+                                        new_sink.append(source);
+                                        sink = Some(new_sink);
+                                        current_path = Some(path);
+                                        current_stream = None;
+                                        seek_offset_secs = target;
+                                        let _ = app.emit(
+                                            "audio:state",
+                                            json!({
+                                                "position": target,
+                                                "playing": autoplay
                                             }),
                                         );
                                     }
@@ -451,15 +693,12 @@ fn audio_worker_loop(app: AppHandle, rx: mpsc::Receiver<AudioCommand>) {
             if let Some(ref s) = sink {
                 if s.empty() {
                     has_active_track = false;
-                    play_started_at = None;
-                    base_pos_secs = 0.0;
+                    current_stream = None;
+                    seek_offset_secs = 0.0;
                     let _ = app.emit("audio:ended", json!({}));
                 } else if last_tick.elapsed() >= Duration::from_millis(250) {
                     last_tick = Instant::now();
-                    let pos = base_pos_secs
-                        + play_started_at
-                            .map(|t| t.elapsed().as_secs_f64())
-                            .unwrap_or(0.0);
+                    let pos = current_playback_position(s, seek_offset_secs);
                     let _ = app.emit(
                         "audio:state",
                         json!({
@@ -509,8 +748,8 @@ mod tests {
                 .map(|d| (d / 2).min(Duration::from_secs(30)))
                 .unwrap_or(Duration::from_secs(3));
             if seek_target >= Duration::from_secs(1) {
-                src.seek_to(seek_target)
-                    .unwrap_or_else(|e| panic!("Failed to seek {:?}: {}", path, e));
+                src.try_seek(seek_target)
+                    .unwrap_or_else(|e| panic!("Failed to try_seek {:?}: {:?}", path, e));
                 let after_seek: Vec<f32> = (&mut src).take(4096).collect();
                 assert_eq!(after_seek.len(), 4096);
                 assert!(after_seek.iter().all(|s| s.is_finite()));

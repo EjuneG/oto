@@ -113,11 +113,134 @@
 
       <!-- Drawer Body: PLAYLISTS -->
       <div v-show="currentTab === 'playlists'" class="drawer-body">
-        <LibraryCatalog
-          v-if="userPlaylists.length > 0"
-          :items="userPlaylists"
-          type="playlist"
-        />
+        <template v-if="userPlaylists.length > 0">
+          <!-- Studio Cassette Hardware Filter & Sort Bar -->
+          <div class="playlist-toolbar">
+            <div class="scene-pills" role="tablist" aria-label="Scene filters">
+              <button
+                type="button"
+                class="scene-pill mono-stamp"
+                :class="{ on: selectedTag === 'ALL' }"
+                @click="selectSceneTag('ALL')"
+              >
+                <span>ALL</span>
+                <span class="pill-count">{{ myPlaylists.length }}</span>
+              </button>
+              <button
+                v-for="item in sceneTagStats"
+                :key="item.tag"
+                type="button"
+                class="scene-pill mono-stamp"
+                :class="{ on: selectedTag === item.tag }"
+                @click="selectSceneTag(item.tag)"
+              >
+                <span>{{ item.tag }}</span>
+                <span class="pill-count">{{ item.count }}</span>
+              </button>
+            </div>
+
+            <div class="toolbar-right">
+              <div
+                class="sort-toggle"
+                role="group"
+                aria-label="Playlist sort order"
+              >
+                <button
+                  type="button"
+                  class="sort-btn mono-stamp"
+                  :class="{ on: playlistSort === 'fixed' }"
+                  @click="setPlaylistSort('fixed')"
+                >
+                  {{ $t('library.sortFixed') || 'FIXED' }}
+                </button>
+                <button
+                  type="button"
+                  class="sort-btn mono-stamp"
+                  :class="{ on: playlistSort === 'recent' }"
+                  @click="setPlaylistSort('recent')"
+                >
+                  {{ $t('library.sortRecent') || 'RECENT' }}
+                </button>
+              </div>
+
+              <div class="playlist-filter-box">
+                <svg-icon icon-class="search" class="search-icon" />
+                <input
+                  ref="playlistFilterInput"
+                  v-model="playlistQuery"
+                  type="text"
+                  class="filter-input"
+                  :placeholder="
+                    $t('library.filterPlaylistsPlaceholder') ||
+                    '/ FILTER ARTIST, TRACK...'
+                  "
+                  @keydown.esc="playlistQuery = ''"
+                />
+                <button
+                  v-show="playlistQuery"
+                  type="button"
+                  class="btn-clear mono-stamp"
+                  @click="playlistQuery = ''"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <PlaylistRack
+            v-if="filteredMyPlaylists.length > 0"
+            :items="filteredMyPlaylists"
+            :search-query="playlistQuery"
+            :sortable="canReorderPlaylists"
+            @filter-tag="selectSceneTag"
+            @reorder="handleReorderPlaylists"
+          />
+
+          <div
+            v-else-if="filteredFamilyPlaylists.length === 0"
+            class="empty-block empty-filtered"
+          >
+            <span class="mono-stamp">{{
+              $t('library.noMatchingPlaylists') || 'NO MATCHING PLAYLISTS'
+            }}</span>
+            <button
+              type="button"
+              class="reset-filter-btn mono-stamp"
+              @click="resetPlaylistFilters"
+            >
+              {{ $t('library.clearFilters') || 'RESET' }}
+            </button>
+          </div>
+
+          <!-- Shared / Family playlists separated cleanly -->
+          <div v-if="familyPlaylists.length > 0 && (selectedTag === 'ALL' || filteredFamilyPlaylists.length > 0)" class="family-section">
+            <button
+              type="button"
+              class="family-header"
+              @click="toggleFamilySection"
+            >
+              <span class="family-label mono-stamp">
+                {{ $t('library.familySection') || 'SHARED · FAMILY' }}
+                · {{ filteredFamilyPlaylists.length }}
+              </span>
+              <span class="family-line"></span>
+              <span class="family-chevron mono-stamp">
+                {{ isFamilyExpanded ? '−' : '+' }}
+              </span>
+            </button>
+            <PlaylistRack
+              v-if="isFamilyExpanded && filteredFamilyPlaylists.length > 0"
+              :items="filteredFamilyPlaylists"
+              :search-query="playlistQuery"
+              :show-index="false"
+              :sortable="canReorderPlaylists"
+              compact
+              @filter-tag="selectSceneTag"
+              @reorder="handleReorderPlaylists"
+            />
+          </div>
+        </template>
         <div v-else class="empty-block">
           <span class="mono-stamp">No playlists.</span>
         </div>
@@ -187,17 +310,36 @@ import NProgress from 'nprogress';
 import { isTauriEnv, tauriInvoke } from '@/tauriBridge';
 
 import LibraryCatalog from '@/components/LibraryCatalog.vue';
+import PlaylistRack from '@/components/PlaylistRack.vue';
 import TrackList from '@/components/TrackList.vue';
 import SvgIcon from '@/components/SvgIcon.vue';
+import { reorderPlaylists } from '@/api/playlist';
+
+const SORT_STORAGE_KEY = 'oto_playlist_sort_v1';
+const FAMILY_COLLAPSE_KEY = 'oto_playlist_family_collapsed_v1';
+const TAG_PRIORITY = ['FOCUS', 'GROOVE', 'NIGHT', 'SLEEP', 'CHILL', 'WORKOUT'];
 
 export default {
   name: 'Library',
-  components: { SvgIcon, LibraryCatalog, TrackList },
+  components: { SvgIcon, LibraryCatalog, PlaylistRack, TrackList },
   inject: ['scrollToMain', 'restoreScrollPosition'],
   data() {
+    let savedSort = 'fixed';
+    let savedFamilyCollapsed = false;
+    try {
+      const s = localStorage.getItem(SORT_STORAGE_KEY);
+      if (s === 'fixed' || s === 'recent') savedSort = s;
+      savedFamilyCollapsed = localStorage.getItem(FAMILY_COLLAPSE_KEY) === '1';
+    } catch (e) {
+      // ignore storage errors
+    }
     return {
       show: false,
       currentTab: 'playlists',
+      playlistSort: savedSort,
+      selectedTag: 'ALL',
+      playlistQuery: '',
+      familyCollapsed: savedFamilyCollapsed,
     };
   },
   computed: {
@@ -207,6 +349,65 @@ export default {
     },
     userPlaylists() {
       return (this.liked.playlists || []).slice(1);
+    },
+    myPlaylists() {
+      return this.userPlaylists.filter(p => (p.owner || 'me') === 'me');
+    },
+    familyPlaylists() {
+      return this.userPlaylists.filter(p => (p.owner || 'me') !== 'me');
+    },
+    sceneTagStats() {
+      const counts = new Map();
+      for (const pl of this.myPlaylists) {
+        for (const tag of this.effectiveTags(pl)) {
+          counts.set(tag, (counts.get(tag) || 0) + 1);
+        }
+      }
+      return Array.from(counts.entries())
+        .sort(([a], [b]) => {
+          const ia = TAG_PRIORITY.indexOf(a);
+          const ib = TAG_PRIORITY.indexOf(b);
+          if (ia !== -1 && ib !== -1) return ia - ib;
+          if (ia !== -1) return -1;
+          if (ib !== -1) return 1;
+          return a.localeCompare(b);
+        })
+        .map(([tag, count]) => ({ tag, count }));
+    },
+    filteredMyPlaylists() {
+      const filtered = this.myPlaylists.filter(pl => {
+        if (
+          this.selectedTag !== 'ALL' &&
+          !this.effectiveTags(pl).includes(this.selectedTag)
+        ) {
+          return false;
+        }
+        return this.matchesPlaylistQuery(pl, this.playlistQuery);
+      });
+      return this.sortPlaylists(filtered);
+    },
+    filteredFamilyPlaylists() {
+      const filtered = this.familyPlaylists.filter(pl => {
+        if (
+          this.selectedTag !== 'ALL' &&
+          !this.effectiveTags(pl).includes(this.selectedTag)
+        ) {
+          return false;
+        }
+        return this.matchesPlaylistQuery(pl, this.playlistQuery);
+      });
+      return this.sortPlaylists(filtered);
+    },
+    isFamilyExpanded() {
+      if (this.playlistQuery.trim()) return true;
+      return !this.familyCollapsed;
+    },
+    canReorderPlaylists() {
+      return (
+        this.playlistSort === 'fixed' &&
+        this.selectedTag === 'ALL' &&
+        !this.playlistQuery.trim()
+      );
     },
     recentCount() {
       return (this.liked.playHistory?.weekData || []).length;
@@ -220,10 +421,146 @@ export default {
   activated() {
     this.restoreScrollPosition();
     this.loadData();
+    window.addEventListener('keydown', this.handleLibraryKeydown);
+  },
+  deactivated() {
+    window.removeEventListener('keydown', this.handleLibraryKeydown);
+  },
+  beforeUnmount() {
+    window.removeEventListener('keydown', this.handleLibraryKeydown);
   },
   methods: {
     ...mapActions(['showToast']),
-    ...mapMutations(['updateModal', 'updateData']),
+    ...mapMutations(['updateModal', 'updateData', 'updateLikedXXX']),
+    effectiveTags(pl) {
+      if (!pl) return [];
+      if (pl.tagsCustom) {
+        return Array.isArray(pl.tags) ? pl.tags : [];
+      }
+      if (Array.isArray(pl.tags) && pl.tags.length > 0) {
+        return pl.tags;
+      }
+      return Array.isArray(pl.inferredTags) ? pl.inferredTags : [];
+    },
+    matchesPlaylistQuery(pl, rawQuery) {
+      const q = (rawQuery || '').trim().toLowerCase();
+      if (!q) return true;
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const hay = [
+        pl.name || '',
+        pl.description || '',
+        this.effectiveTags(pl).join(' '),
+        Array.isArray(pl.previewArtists) ? pl.previewArtists.join(' ') : '',
+        pl.searchIndex || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return tokens.every(tok => hay.includes(tok));
+    },
+    sortPlaylists(list) {
+      const copy = [...list];
+      if (this.playlistSort === 'recent') {
+        return copy.sort((a, b) => {
+          const playDiff = (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0);
+          if (playDiff !== 0) return playDiff;
+          const updDiff = (b.updateTime || 0) - (a.updateTime || 0);
+          if (updDiff !== 0) return updDiff;
+          return (b.id || 0) - (a.id || 0);
+        });
+      }
+      // Fixed slot order: pinned first, then custom sortOrder, then stable creation order (never shuffles on play)
+      return copy.sort((a, b) => {
+        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+        if (pinDiff !== 0) return pinDiff;
+        const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        const createDiff = (a.createTime || 0) - (b.createTime || 0);
+        if (createDiff !== 0) return createDiff;
+        return (a.id || 0) - (b.id || 0);
+      });
+    },
+    handleReorderPlaylists({ items, pinChanged, nextPinned }) {
+      if (!Array.isArray(items) || items.length === 0) return;
+
+      // Optimistic local update for instant zero-flicker slot settlement
+      const patchMap = new Map();
+      items.forEach((entry, idx) => {
+        patchMap.set(entry.id, {
+          sortOrder: idx + 1,
+          pinned: Boolean(entry.pinned),
+        });
+      });
+      const currentList = Array.isArray(this.liked.playlists)
+        ? this.liked.playlists
+        : [];
+      const nextList = currentList.map(pl => {
+        const patch = patchMap.get(pl.id);
+        if (!patch) return pl;
+        return {
+          ...pl,
+          sortOrder: patch.sortOrder,
+          pinned: patch.pinned,
+        };
+      });
+      this.updateLikedXXX({ name: 'playlists', data: nextList });
+
+      reorderPlaylists(items)
+        .then(res => {
+          if (res.code === 200 || res.ok) {
+            if (pinChanged) {
+              this.showToast(
+                nextPinned
+                  ? this.$t('toast.pinnedAndReordered') || '已置顶并调整顺序'
+                  : this.$t('toast.unpinnedAndReordered') || '已取消置顶并调整顺序'
+              );
+            }
+          } else {
+            this.$store.dispatch('fetchLikedPlaylist');
+            this.showToast(this.$t('toast.reorderFailed') || '保存排序失败');
+          }
+        })
+        .catch(() => {
+          this.$store.dispatch('fetchLikedPlaylist');
+          this.showToast(this.$t('toast.reorderFailed') || '保存排序失败');
+        });
+    },
+    setPlaylistSort(mode) {
+      this.playlistSort = mode;
+      try {
+        localStorage.setItem(SORT_STORAGE_KEY, mode);
+      } catch (e) {
+        // ignore
+      }
+    },
+    selectSceneTag(tag) {
+      this.selectedTag = this.selectedTag === tag && tag !== 'ALL' ? 'ALL' : tag;
+    },
+    resetPlaylistFilters() {
+      this.selectedTag = 'ALL';
+      this.playlistQuery = '';
+    },
+    toggleFamilySection() {
+      this.familyCollapsed = !this.familyCollapsed;
+      try {
+        localStorage.setItem(
+          FAMILY_COLLAPSE_KEY,
+          this.familyCollapsed ? '1' : '0'
+        );
+      } catch (e) {
+        // ignore
+      }
+    },
+    handleLibraryKeydown(e) {
+      if (
+        this.currentTab === 'playlists' &&
+        e.key === '/' &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault();
+        this.$refs.playlistFilterInput?.focus();
+      }
+    },
     loadData() {
       if (this.liked.songsWithDetails.length > 0) {
         NProgress.done();
@@ -597,6 +934,239 @@ export default {
 
 .drawer-body {
   padding-top: 4px;
+}
+
+/* ============================== PLAYLIST TOOLBAR ============================== */
+
+.playlist-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.scene-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.scene-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--ink-soft);
+  background: transparent;
+  border: 1px solid var(--housing-hairline);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+
+  .pill-count {
+    font-size: 10px;
+    color: var(--ink-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  &:hover {
+    color: var(--ink-strong);
+    border-color: var(--ink-soft);
+    background: var(--housing-elev);
+  }
+
+  &.on {
+    color: var(--ink-strong);
+    background: var(--housing-divider);
+    border-color: var(--ink-soft);
+
+    .pill-count {
+      color: var(--tape-orange);
+    }
+  }
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.sort-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--housing-elev);
+  border: 1px solid var(--housing-hairline);
+}
+
+.sort-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--ink-soft);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+
+  &:hover {
+    color: var(--ink-strong);
+  }
+
+  &.on {
+    background: var(--housing-divider);
+    color: var(--ink-strong);
+  }
+}
+
+.playlist-filter-box {
+  display: flex;
+  align-items: center;
+  background: var(--housing-elev);
+  border: 1px solid var(--housing-hairline);
+  border-radius: 6px;
+  height: 30px;
+  padding: 0 9px;
+  width: 210px;
+  box-sizing: border-box;
+  transition: border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+
+  &:focus-within {
+    border-color: var(--ink-soft);
+    background: var(--housing-divider);
+  }
+
+  .search-icon {
+    width: 12px;
+    height: 12px;
+    color: var(--ink-soft);
+    margin-right: 6px;
+    flex-shrink: 0;
+  }
+
+  .filter-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--ink-strong);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    outline: none;
+
+    &::placeholder {
+      font-family: var(--font-mono);
+      color: var(--ink-soft);
+      font-size: 10.5px;
+      letter-spacing: 0.05em;
+    }
+  }
+
+  .btn-clear {
+    background: transparent;
+    border: none;
+    color: var(--ink-soft);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 2px 3px;
+    line-height: 1;
+
+    &:hover {
+      color: var(--ink-strong);
+    }
+  }
+}
+
+.family-section {
+  margin-top: 26px;
+}
+
+.family-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 4px 2px 10px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--ink-soft);
+  transition: color var(--motion-fast) var(--ease-out);
+
+  &:hover {
+    color: var(--ink-strong);
+  }
+
+  .family-label {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    flex: none;
+  }
+
+  .family-line {
+    flex: 1;
+    height: 1px;
+    background: var(--housing-hairline);
+  }
+
+  .family-chevron {
+    flex: none;
+    font-size: 13px;
+    width: 18px;
+    text-align: center;
+  }
+}
+
+.empty-filtered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.reset-filter-btn {
+  padding: 5px 12px;
+  border-radius: 5px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--ink-mid);
+  background: var(--housing-elev);
+  border: 1px solid var(--housing-hairline);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--ink-strong);
+    border-color: var(--ink-soft);
+  }
+}
+
+@media (max-width: 640px) {
+  .toolbar-right {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .playlist-filter-box {
+    flex: 1;
+    width: auto;
+  }
 }
 
 .local-meta-bar {

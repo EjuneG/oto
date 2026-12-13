@@ -3,12 +3,68 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
+
+/// Lightweight cooperative cancellation token backed by `tokio::sync::watch`.
+/// Zero extra crate dependencies and safe against missed wakeups.
+#[derive(Clone)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    tx: Arc<watch::Sender<bool>>,
+    _rx: Arc<watch::Receiver<bool>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            tx: Arc::new(tx),
+            _rx: Arc::new(rx),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.tx.subscribe();
+        if self.is_cancelled() {
+            return;
+        }
+        let _ = rx.wait_for(|&v| v).await;
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub const CANCELLED_ERR_PREFIX: &str = "CANCELLED:";
+
+pub fn is_cancelled_err(err: &str) -> bool {
+    err.starts_with(CANCELLED_ERR_PREFIX)
+}
 
 const PROGRESS_PREFIX: &str = "CASSETTE_PROGRESS|";
 const FILE_PREFIX: &str = "CASSETTE_FILE|";
@@ -128,22 +184,79 @@ pub async fn probe_exe(exe: &str, arg: &str) -> Option<(String, String)> {
     Some((exe.to_string(), first_line))
 }
 
+static YTDLP_CACHE: OnceLock<RwLock<HashMap<String, (Option<(String, String)>, Instant)>>> =
+    OnceLock::new();
+static FFMPEG_CACHE: OnceLock<RwLock<Option<(Option<(String, String)>, Instant)>>> =
+    OnceLock::new();
+static SYSTEM_PROXY_CACHE: OnceLock<RwLock<Option<(Option<String>, Instant, u64)>>> =
+    OnceLock::new();
+static PROXY_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const NEGATIVE_PROBE_TTL: Duration = Duration::from_secs(10);
+const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(30);
+
+pub fn proxy_epoch() -> u64 {
+    PROXY_EPOCH.load(Ordering::Acquire)
+}
+
+fn cached_exe_still_valid(found: &Option<(String, String)>, checked_at: Instant) -> bool {
+    match found {
+        Some((exe, _)) => {
+            let p = Path::new(exe);
+            !p.is_absolute() || p.exists()
+        }
+        None => checked_at.elapsed() < NEGATIVE_PROBE_TTL,
+    }
+}
+
 pub async fn find_ytdlp(explicit: Option<&str>) -> Option<(String, String)> {
-    for cand in ytdlp_candidates(explicit) {
-        if let Some(found) = probe_exe(&cand, "--version").await {
-            return Some(found);
+    let key = explicit.unwrap_or("").trim().to_string();
+    let cache = YTDLP_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some((found, ts)) = guard.get(&key) {
+            if cached_exe_still_valid(found, *ts) {
+                return found.clone();
+            }
         }
     }
-    None
+
+    let mut result = None;
+    for cand in ytdlp_candidates(explicit) {
+        if let Some(found) = probe_exe(&cand, "--version").await {
+            result = Some(found);
+            break;
+        }
+    }
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, (result.clone(), Instant::now()));
+    }
+    result
 }
 
 pub async fn find_ffmpeg() -> Option<(String, String)> {
-    for cand in ffmpeg_candidates() {
-        if let Some(found) = probe_exe(&cand, "-version").await {
-            return Some(found);
+    let cache = FFMPEG_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some((found, ts)) = guard.as_ref() {
+            if cached_exe_still_valid(found, *ts) {
+                return found.clone();
+            }
         }
     }
-    None
+
+    let mut result = None;
+    for cand in ffmpeg_candidates() {
+        if let Some(found) = probe_exe(&cand, "-version").await {
+            result = Some(found);
+            break;
+        }
+    }
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((result.clone(), Instant::now()));
+    }
+    result
 }
 
 static CONFIGURED_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
@@ -155,6 +268,13 @@ pub fn set_configured_proxy(proxy: Option<String>) {
     let lock = CONFIGURED_PROXY.get_or_init(|| RwLock::new(None));
     if let Ok(mut guard) = lock.write() {
         *guard = cleaned;
+    }
+    PROXY_EPOCH.fetch_add(1, Ordering::AcqRel);
+    crate::stream_resolver::invalidate_visitor_data();
+    if let Some(sys_cache) = SYSTEM_PROXY_CACHE.get() {
+        if let Ok(mut g) = sys_cache.write() {
+            *g = None;
+        }
     }
 }
 
@@ -179,6 +299,25 @@ pub async fn resolve_proxy(explicit: Option<&str>) -> Option<String> {
             }
         }
     }
+
+    let epoch = proxy_epoch();
+    let sys_cache = SYSTEM_PROXY_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = sys_cache.read() {
+        if let Some((cached_proxy, ts, cached_epoch)) = guard.as_ref() {
+            if *cached_epoch == epoch && ts.elapsed() < SYSTEM_PROXY_TTL {
+                return cached_proxy.clone();
+            }
+        }
+    }
+
+    let detected = detect_system_proxy().await;
+    if let Ok(mut guard) = sys_cache.write() {
+        *guard = Some((detected.clone(), Instant::now(), epoch));
+    }
+    detected
+}
+
+async fn detect_system_proxy() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         // Check GNOME / Pop!_OS system proxy via gsettings
@@ -231,6 +370,54 @@ pub async fn resolve_proxy(explicit: Option<&str>) -> Option<String> {
         }
     }
     None
+}
+
+/// Fast container magic-byte header validation (~20µs) to avoid redundant full Symphonia
+/// probe + first-frame decode on cached audio hits before `audio_load`.
+pub fn quick_validate_audio_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < 128 {
+        return false;
+    }
+    let mut head = [0u8; 32];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    if n < 12 {
+        return false;
+    }
+    let slice = &head[..n];
+    // MP4 / M4A (`....ftyp`)
+    if &slice[4..8] == b"ftyp" {
+        return true;
+    }
+    // FLAC
+    if &slice[0..4] == b"fLaC" {
+        return true;
+    }
+    // OGG / OPUS
+    if &slice[0..4] == b"OggS" {
+        return true;
+    }
+    // WAV (`RIFF....WAVE`)
+    if &slice[0..4] == b"RIFF" && &slice[8..12] == b"WAVE" {
+        return true;
+    }
+    // MP3 (ID3 tag or MPEG frame sync)
+    if &slice[0..3] == b"ID3" || (slice[0] == 0xFF && (slice[1] & 0xE0) == 0xE0) {
+        return true;
+    }
+    // WebM / Matroska EBML
+    if slice[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return true;
+    }
+    // Fallback to Symphonia for less common containers (AIFF, ALAC, raw ADTS, etc.)
+    crate::audio::SymphoniaSource::try_from_path(path).is_ok()
 }
 
 fn parse_progress_line(line: &str) -> Option<(f64, String)> {
@@ -315,18 +502,19 @@ fn pick_thumbnail(info: &Value) -> String {
         .to_string()
 }
 
-async fn write_clean_tags_with_ffmpeg(
+pub(crate) async fn write_clean_tags_with_ffmpeg_cancellable(
     ffmpeg_exe: &str,
     input_path: &Path,
+    output_path: &Path,
     title: &str,
     artist: &str,
     album: &str,
+    cancel: Option<&CancelToken>,
 ) -> Option<PathBuf> {
     let ext = input_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("m4a");
-    let tagged_path = input_path.with_file_name(format!("tagged.{}", ext));
     let mut args = vec![
         "-y".to_string(),
         "-loglevel".to_string(),
@@ -351,37 +539,234 @@ async fn write_clean_tags_with_ffmpeg(
         format!("artist={}", artist),
         "-metadata".to_string(),
         format!("album={}", album),
-        tagged_path.to_string_lossy().to_string(),
+        output_path.to_string_lossy().to_string(),
     ]);
-    let status = quiet_command(ffmpeg_exe)
-        .args(&args)
-        .status()
-        .await
-        .ok()?;
-    if status.success() && tagged_path.exists() {
-        Some(tagged_path)
+    let mut cmd = quiet_command(ffmpeg_exe);
+    cmd.args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let status = if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            _ = tok.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = fs::remove_file(output_path);
+                return None;
+            }
+            res = child.wait() => res.ok()?,
+        }
+    } else {
+        child.wait().await.ok()?
+    };
+    if status.success() && output_path.exists() {
+        Some(output_path.to_path_buf())
     } else {
         None
     }
 }
 
-static IN_FLIGHT_RESOLVES: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
-
-fn get_resolve_lock(num_id: i64) -> Arc<tokio::sync::Mutex<()>> {
-    let map_mutex = IN_FLIGHT_RESOLVES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map_mutex.lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .entry(num_id)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+async fn write_clean_tags_with_ffmpeg(
+    ffmpeg_exe: &str,
+    input_path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+) -> Option<PathBuf> {
+    let ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("m4a");
+    let tagged_path = input_path.with_file_name(format!("tagged.{}", ext));
+    write_clean_tags_with_ffmpeg_cancellable(
+        ffmpeg_exe,
+        input_path,
+        &tagged_path,
+        title,
+        artist,
+        album,
+        None,
+    )
+    .await
 }
 
-/// Resolve and cache audio for a track when played in `Player.js`.
-///
-/// 1. Returns immediately (`<1ms`) if already cached in `~/.local/share/oto/audio/{library,cache}/`
-///    or if this is a local disk track (`storage_tier == "local"`).
-/// 2. Otherwise runs `yt-dlp` to download the best `.m4a` stream, tags it, and saves into `library/` or `cache/`.
+struct InFlightResolveEntry {
+    cancel: CancelToken,
+    result_rx: watch::Receiver<Option<Result<Value, String>>>,
+    session_rx: watch::Receiver<Option<Arc<crate::streaming::StreamSession>>>,
+    is_foreground: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundScope {
+    Desktop = 0,
+    Web = 1,
+}
+
+static ACTIVE_PLAYBACK_GEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static ACTIVE_FOREGROUND: OnceLock<Mutex<[Option<(i64, u64, CancelToken)>; 2]>> = OnceLock::new();
+static IN_FLIGHT_RESOLVES: OnceLock<Mutex<HashMap<i64, Arc<InFlightResolveEntry>>>> =
+    OnceLock::new();
+
+pub fn current_playback_gen() -> u64 {
+    current_playback_gen_scoped(ForegroundScope::Desktop)
+}
+
+fn current_playback_gen_scoped(scope: ForegroundScope) -> u64 {
+    ACTIVE_PLAYBACK_GEN[scope as usize].load(Ordering::Acquire)
+}
+
+/// Bump foreground playback generation for `scope` and cancel any prior foreground resolve
+/// in that same scope unless the other scope is still actively tracking that track.
+pub fn activate_foreground_track(num_id: i64, token: Option<CancelToken>) -> u64 {
+    activate_foreground_track_scoped(ForegroundScope::Desktop, num_id, token)
+}
+
+pub fn activate_foreground_track_scoped(
+    scope: ForegroundScope,
+    num_id: i64,
+    token: Option<CancelToken>,
+) -> u64 {
+    let idx = scope as usize;
+    let other_idx = 1 - idx;
+    let gen = ACTIVE_PLAYBACK_GEN[idx].fetch_add(1, Ordering::AcqRel) + 1;
+    let fg_lock = ACTIVE_FOREGROUND.get_or_init(|| Mutex::new([None, None]));
+    let prev_to_cancel = {
+        let mut guard = fg_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let old = guard[idx].take();
+        if let Some(tok) = token {
+            guard[idx] = Some((num_id, gen, tok));
+        }
+        old.and_then(|(old_id, _old_gen, old_tok)| {
+            let shared_with_other = guard[other_idx]
+                .as_ref()
+                .map(|(other_id, _, _)| *other_id == old_id)
+                .unwrap_or(false);
+            if old_id != num_id && !shared_with_other {
+                Some(old_tok)
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(old_tok) = prev_to_cancel {
+        old_tok.cancel();
+    }
+    gen
+}
+
+struct ResolveMapGuard {
+    num_id: i64,
+    tx: Option<watch::Sender<Option<Result<Value, String>>>>,
+    session_tx: watch::Sender<Option<Arc<crate::streaming::StreamSession>>>,
+}
+
+impl ResolveMapGuard {
+    fn publish_session(&self, session: Arc<crate::streaming::StreamSession>) {
+        let _ = self.session_tx.send(Some(session));
+    }
+
+    fn finish(mut self, res: Result<Value, String>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+        if let Some(m) = IN_FLIGHT_RESOLVES.get() {
+            if let Ok(mut g) = m.lock() {
+                g.remove(&self.num_id);
+            }
+        }
+    }
+}
+
+impl Drop for ResolveMapGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err(format!(
+                "{} resolve task aborted",
+                CANCELLED_ERR_PREFIX
+            ))));
+        }
+        if let Some(m) = IN_FLIGHT_RESOLVES.get() {
+            if let Ok(mut g) = m.lock() {
+                g.remove(&self.num_id);
+            }
+        }
+    }
+}
+
+enum ResolveSlot {
+    Leader {
+        token: CancelToken,
+        guard: ResolveMapGuard,
+    },
+    Follower {
+        entry: Arc<InFlightResolveEntry>,
+    },
+}
+
+fn acquire_resolve_slot(
+    num_id: i64,
+    preload: bool,
+    scope: ForegroundScope,
+) -> (ResolveSlot, u64) {
+    let map = IN_FLIGHT_RESOLVES.get_or_init(|| Mutex::new(HashMap::new()));
+    let existing = {
+        let guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .get(&num_id)
+            .filter(|e| !e.cancel.is_cancelled())
+            .cloned()
+    };
+
+    if let Some(entry) = existing {
+        let gen = if !preload {
+            // Promote ongoing preload task to foreground seamlessly without restarting download
+            entry.is_foreground.store(true, Ordering::Release);
+            activate_foreground_track_scoped(scope, num_id, Some(entry.cancel.clone()))
+        } else {
+            current_playback_gen_scoped(scope)
+        };
+        return (ResolveSlot::Follower { entry }, gen);
+    }
+
+    let token = CancelToken::new();
+    let gen = if !preload {
+        activate_foreground_track_scoped(scope, num_id, Some(token.clone()))
+    } else {
+        current_playback_gen_scoped(scope)
+    };
+
+    let (tx, rx) = watch::channel(None);
+    let (session_tx, session_rx) = watch::channel(None);
+    let entry = Arc::new(InFlightResolveEntry {
+        cancel: token.clone(),
+        result_rx: rx,
+        session_rx,
+        is_foreground: AtomicBool::new(!preload),
+    });
+
+    {
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(num_id, entry);
+    }
+
+    (
+        ResolveSlot::Leader {
+            token,
+            guard: ResolveMapGuard {
+                num_id,
+                tx: Some(tx),
+                session_tx,
+            },
+        },
+        gen,
+    )
+}
+
+/// Compatibility wrapper using `&Database` (keeps `<0.2ms` fast path for cached hits
+/// without opening a second SQLite handle; only opens an Arc handle on cache miss).
 pub async fn resolve_track_audio(
     db: &Database,
     track: TrackInput,
@@ -394,16 +779,15 @@ pub async fn resolve_track_audio(
         db.record_play(num_id);
     }
 
-    let track_lock = get_resolve_lock(num_id);
-    let _resolve_guard = track_lock.lock().await;
-
-    // 1. Fast path: local disk hit (verified decodable)
     let is_local_tier = db.get_track_storage_tier(num_id).as_deref() == Some("local")
         || track.storage_tier.as_deref() == Some("local")
         || track.source_type.as_deref() == Some("local");
 
     if let Some((cached_path, dur_ms)) = db.get_cached_audio_path(num_id) {
-        if crate::audio::SymphoniaSource::try_from_path(&cached_path).is_ok() {
+        if quick_validate_audio_file(&cached_path) {
+            if !preload {
+                activate_foreground_track(num_id, None);
+            }
             return Ok(json!({
                 "path": cached_path.to_string_lossy().to_string(),
                 "durationMs": dur_ms,
@@ -421,7 +805,257 @@ pub async fn resolve_track_audio(
         return Err("Local audio file is missing or unmounted on disk".into());
     }
 
-    // 2. Check DB for stored metadata (rawId, sourceType, sourceUrl)
+    let wait_for_archive = preload;
+    let db_arc = Arc::new(Database::init_at(db.base_dir.clone())?);
+    resolve_track_audio_arc(
+        db_arc,
+        track,
+        explicit_proxy,
+        explicit_ytdlp,
+        preload,
+        wait_for_archive,
+    )
+    .await
+}
+
+/// Resolve and stream/cache audio for a track using the C3 three-tier pipeline:
+///
+/// 1. Fast disk hit (`<0.2ms`) via lightweight magic-byte validation for local / cached tracks.
+/// 2. Seamless adoption of any active `StreamSession` for the same track across Desktop / Web Host / Preload.
+/// 3. Zero-subprocess direct stream resolution (YouTube VISIONOS / Bilibili API / legacy YTM lookup)
+///    -> write-through 10MB HTTP Range `StreamSession` -> returns `otostream://<id>` at 32 KiB
+///    for Desktop foreground (`wait_for_archive == false`), or waits for background `+faststart` M4A
+///    archival for Web Host / Preload (`wait_for_archive == true`).
+/// 4. Automatic fallback to cancellable `yt-dlp` (`kill_on_drop(true)`).
+pub async fn resolve_track_audio_arc(
+    db: Arc<Database>,
+    track: TrackInput,
+    explicit_proxy: Option<String>,
+    explicit_ytdlp: Option<String>,
+    preload: bool,
+    wait_for_archive: bool,
+) -> Result<Value, String> {
+    resolve_track_audio_arc_scoped(
+        db,
+        track,
+        explicit_proxy,
+        explicit_ytdlp,
+        preload,
+        wait_for_archive,
+        ForegroundScope::Desktop,
+    )
+    .await
+}
+
+pub async fn resolve_track_audio_arc_scoped(
+    db: Arc<Database>,
+    track: TrackInput,
+    explicit_proxy: Option<String>,
+    explicit_ytdlp: Option<String>,
+    preload: bool,
+    wait_for_archive: bool,
+    scope: ForegroundScope,
+) -> Result<Value, String> {
+    let num_id = db.upsert_track(&track)?;
+    if !preload {
+        db.record_play(num_id);
+    }
+
+    // 1. Fast path: local disk hit (lightweight magic-byte header validation)
+    let is_local_tier = db.get_track_storage_tier(num_id).as_deref() == Some("local")
+        || track.storage_tier.as_deref() == Some("local")
+        || track.source_type.as_deref() == Some("local");
+
+    if let Some((cached_path, dur_ms)) = db.get_cached_audio_path(num_id) {
+        if quick_validate_audio_file(&cached_path) {
+            if !preload {
+                // Switching to a cached/local track cancels any previous uncached foreground download in this scope
+                activate_foreground_track_scoped(scope, num_id, None);
+            }
+            return Ok(json!({
+                "path": cached_path.to_string_lossy().to_string(),
+                "durationMs": dur_ms,
+                "cached": true
+            }));
+        } else if is_local_tier {
+            return Err(format!(
+                "Local audio file cannot be decoded: {}",
+                cached_path.to_string_lossy()
+            ));
+        } else {
+            db.invalidate_cached_audio(num_id);
+        }
+    } else if is_local_tier {
+        return Err("Local audio file is missing or unmounted on disk".into());
+    }
+
+    // 1.5 Reuse an already active write-through StreamSession for this track (e.g. Desktop adopting Preload, or Web sharing Desktop)
+    if let Some(active_session) = crate::streaming::get_active_session_for_track(num_id) {
+        if !preload {
+            activate_foreground_track_scoped(scope, num_id, Some(active_session.cancel.clone()));
+        }
+        let (path_or_uri, is_streaming) = crate::streaming::await_session_ready(
+            &active_session,
+            wait_for_archive,
+            &active_session.cancel,
+        )
+        .await?;
+        let dur = active_session
+            .duration_ms
+            .load(Ordering::Acquire);
+        return Ok(json!({
+            "path": path_or_uri,
+            "durationMs": if dur > 0 { dur } else { track.dt },
+            "cached": false,
+            "streaming": is_streaming
+        }));
+    }
+
+    // 2. Coordinate foreground preemption / preload adoption / singleflight deduplication
+    let (slot, my_gen) = acquire_resolve_slot(num_id, preload, scope);
+    match slot {
+        ResolveSlot::Follower { entry } => {
+            let mut rx = entry.result_rx.clone();
+            let mut sess_rx = entry.session_rx.clone();
+            loop {
+                if !wait_for_archive {
+                    let existing_sess = sess_rx.borrow().clone();
+                    if let Some(session) = existing_sess {
+                        let (path_or_uri, is_streaming) = crate::streaming::await_session_ready(
+                            &session,
+                            false,
+                            &entry.cancel,
+                        )
+                        .await?;
+                        let dur = session.duration_ms.load(Ordering::Acquire);
+                        return Ok(json!({
+                            "path": path_or_uri,
+                            "durationMs": if dur > 0 { dur } else { track.dt },
+                            "cached": false,
+                            "streaming": is_streaming
+                        }));
+                    }
+                }
+                let next_event: Result<Option<Arc<crate::streaming::StreamSession>>, Option<Result<Value, String>>> = tokio::select! {
+                    biased;
+                    _ = entry.cancel.cancelled(), if !preload => {
+                        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+                    }
+                    changed = sess_rx.changed(), if !wait_for_archive => {
+                        if changed.is_ok() {
+                            Ok(sess_rx.borrow().clone())
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    wait_res = rx.wait_for(|v| v.is_some()) => {
+                        let cloned = wait_res.ok().and_then(|val| val.clone());
+                        Err(cloned)
+                    }
+                };
+
+                match next_event {
+                    Ok(Some(session)) => {
+                        let (path_or_uri, is_streaming) = crate::streaming::await_session_ready(
+                            &session,
+                            false,
+                            &entry.cancel,
+                        )
+                        .await?;
+                        let dur = session.duration_ms.load(Ordering::Acquire);
+                        return Ok(json!({
+                            "path": path_or_uri,
+                            "durationMs": if dur > 0 { dur } else { track.dt },
+                            "cached": false,
+                            "streaming": is_streaming
+                        }));
+                    }
+                    Ok(None) => continue,
+                    Err(Some(res)) => {
+                        // If we need archived file (Web Host/Preload) but leader returned otostream://, wait for archival
+                        if wait_for_archive {
+                            if let Ok(ref ok_val) = res {
+                                if let Some(p) = ok_val.get("path").and_then(|v| v.as_str()) {
+                                    if let Some(sid) = p.strip_prefix(crate::streaming::STREAM_URI_PREFIX) {
+                                        if let Some(sess) = crate::streaming::get_stream_session(sid) {
+                                            let (archived_path, _) = crate::streaming::await_session_ready(
+                                                &sess,
+                                                true,
+                                                &entry.cancel,
+                                            )
+                                            .await?;
+                                            let dur = sess.duration_ms.load(Ordering::Acquire);
+                                            return Ok(json!({
+                                                "path": archived_path,
+                                                "durationMs": if dur > 0 { dur } else { track.dt },
+                                                "cached": false,
+                                                "streaming": false
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return res;
+                    }
+                    Err(None) => {
+                        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+                    }
+                }
+            }
+        }
+        ResolveSlot::Leader { token, guard } => {
+            // Re-check cache after acquiring leader slot (another task may have just finished)
+            if let Some((cached_path, dur_ms)) = db.get_cached_audio_path(num_id) {
+                if quick_validate_audio_file(&cached_path) {
+                    let res = Ok(json!({
+                        "path": cached_path.to_string_lossy().to_string(),
+                        "durationMs": dur_ms,
+                        "cached": true
+                    }));
+                    guard.finish(res.clone());
+                    return res;
+                }
+            }
+
+            let res = resolve_track_c3_pipeline(
+                db,
+                num_id,
+                &track,
+                explicit_proxy.as_deref(),
+                explicit_ytdlp.as_deref(),
+                preload,
+                wait_for_archive,
+                my_gen,
+                scope,
+                &token,
+                &guard,
+            )
+            .await;
+
+            guard.finish(res.clone());
+            res
+        }
+    }
+}
+
+async fn resolve_track_c3_pipeline(
+    db: Arc<Database>,
+    num_id: i64,
+    track: &TrackInput,
+    explicit_proxy: Option<&str>,
+    explicit_ytdlp: Option<&str>,
+    preload: bool,
+    wait_for_archive: bool,
+    my_gen: u64,
+    scope: ForegroundScope,
+    cancel: &CancelToken,
+    guard: &ResolveMapGuard,
+) -> Result<Value, String> {
+    if cancel.is_cancelled() || (!preload && current_playback_gen_scoped(scope) != my_gen) {
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+    }
+
     let stored_meta = db.get_track_json(num_id);
     let source_url = track.source_url.clone().or_else(|| {
         stored_meta
@@ -430,21 +1064,183 @@ pub async fn resolve_track_audio(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
     });
-    let _source_type = track.source_type.clone().or_else(|| {
-        stored_meta
-            .as_ref()
-            .and_then(|m| m.get("sourceType"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    });
-    let _raw_id = stored_meta
+    let raw_id = stored_meta
         .as_ref()
         .and_then(|m| m.get("rawId"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| track.id.clone());
 
+    let artist_names: String = track
+        .artists
+        .iter()
+        .map(|a| a.name.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let album_name = track
+        .album
+        .as_ref()
+        .map(|a| a.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Cassette".to_string());
+
+    let proxy = resolve_proxy(explicit_proxy).await;
+    if cancel.is_cancelled() {
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+    }
+
+    // Tier 1: Zero-subprocess direct stream resolvers (YouTube VISIONOS / Bilibili API / legacy YTM lookup)
+    let mut resolved_stream: Option<crate::stream_resolver::ResolvedStream> = None;
+
+    let yt_vid = source_url
+        .as_deref()
+        .and_then(crate::stream_resolver::extract_youtube_video_id)
+        .or_else(|| crate::stream_resolver::extract_youtube_video_id(&raw_id));
+
+    if let Some(vid) = yt_vid {
+        match crate::stream_resolver::resolve_youtube_visionos(&vid, proxy.as_deref(), cancel).await {
+            Ok(s) => resolved_stream = Some(s),
+            Err(e) if is_cancelled_err(&e) => return Err(e),
+            Err(_) => {}
+        }
+    } else if let Some(ref url) = source_url {
+        if crate::stream_resolver::extract_bilibili_bvid(url).is_some() {
+            match crate::stream_resolver::resolve_bilibili_api(url, proxy.as_deref(), cancel).await {
+                Ok(s) => resolved_stream = Some(s),
+                Err(e) if is_cancelled_err(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    } else if explicit_ytdlp.is_none() {
+        // Legacy ncm / itunes track without source_url: look up via YTM Innertube -> VISIONOS
+        let query = if artist_names.is_empty() {
+            track.name.clone()
+        } else {
+            format!("{} {}", artist_names, track.name)
+        };
+        match crate::stream_resolver::resolve_legacy_track_via_ytm(&query, proxy.as_deref(), cancel)
+            .await
+        {
+            Ok(s) => {
+                if let Some(ref canon_url) = s.resolved_source_url {
+                    db.set_track_source_url_if_empty(num_id, canon_url);
+                }
+                resolved_stream = Some(s);
+            }
+            Err(e) if is_cancelled_err(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    // Tier 2 (Fallback L1): yt-dlp -j --skip-download for generic sites (SoundCloud, Bandcamp, etc.)
+    // Skip L1 when caller explicitly passed a custom yt-dlp binary for a non-YT/Bili URL to avoid double-spawning custom wrappers.
+    if resolved_stream.is_none() && explicit_ytdlp.is_none() && !cancel.is_cancelled() {
+        if let Some((ytdlp_exe, _)) = find_ytdlp(explicit_ytdlp).await {
+            let target = if let Some(ref url) = source_url.as_ref().filter(|u| u.starts_with("http")) {
+                (*url).clone()
+            } else if artist_names.is_empty() {
+                format!("ytsearch1:{} audio", track.name)
+            } else {
+                format!("ytsearch1:{} - {} audio", artist_names, track.name)
+            };
+            match crate::stream_resolver::resolve_via_ytdlp_url(
+                &target,
+                proxy.as_deref(),
+                &ytdlp_exe,
+                cancel,
+            )
+            .await
+            {
+                Ok(s) => resolved_stream = Some(s),
+                Err(e) if is_cancelled_err(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    // If Tier 1 or Tier 2 resolved a direct stream, feed it into the write-through StreamSession engine!
+    if let Some(mut stream) = resolved_stream {
+        if stream.duration_ms.unwrap_or(0) <= 0 && track.dt > 0 {
+            stream.duration_ms = Some(track.dt);
+        }
+        let duration_ms = stream.duration_ms.unwrap_or(track.dt);
+        let meta = crate::streaming::ArchiveMeta {
+            title: track.name.clone(),
+            artist: artist_names.clone(),
+            album: album_name.clone(),
+        };
+        if let Ok(session) = crate::streaming::start_stream_session(
+            Arc::clone(&db),
+            num_id,
+            stream,
+            meta,
+            proxy.clone(),
+            cancel.clone(),
+        ) {
+            guard.publish_session(session.clone());
+            match crate::streaming::await_session_ready(&session, wait_for_archive, cancel).await {
+                Ok((path_or_uri, is_streaming)) => {
+                    return Ok(json!({
+                        "path": path_or_uri,
+                        "durationMs": duration_ms,
+                        "cached": false,
+                        "streaming": is_streaming
+                    }));
+                }
+                Err(e) if is_cancelled_err(&e) => return Err(e),
+                Err(_) => {
+                    // Direct stream download failed (e.g. expired CDN signature / 403) -> fall through to L2 yt-dlp full download
+                }
+            }
+        }
+    }
+
+    // Tier 3 (Fallback L2): Full cancellable yt-dlp download + ffmpeg faststart
+    resolve_track_via_ytdlp_cancellable(
+        &db,
+        num_id,
+        track,
+        explicit_proxy,
+        explicit_ytdlp,
+        preload,
+        my_gen,
+        scope,
+        cancel,
+    )
+    .await
+}
+
+async fn resolve_track_via_ytdlp_cancellable(
+    db: &Database,
+    num_id: i64,
+    track: &TrackInput,
+    explicit_proxy: Option<&str>,
+    explicit_ytdlp: Option<&str>,
+    preload: bool,
+    my_gen: u64,
+    scope: ForegroundScope,
+    cancel: &CancelToken,
+) -> Result<Value, String> {
+    if cancel.is_cancelled() || (!preload && current_playback_gen_scoped(scope) != my_gen) {
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+    }
+
+    // Check DB for stored metadata (rawId, sourceType, sourceUrl)
+    let stored_meta = db.get_track_json(num_id);
+    let source_url = track.source_url.clone().or_else(|| {
+        stored_meta
+            .as_ref()
+            .and_then(|m| m.get("sourceUrl"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    });
+
     let ffmpeg = find_ffmpeg().await;
+    if cancel.is_cancelled() {
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+    }
+
     let artist_names: String = track
         .artists
         .iter()
@@ -456,13 +1252,18 @@ pub async fn resolve_track_audio(
     let temp_dir = env::temp_dir().join(format!("oto-resolve-{}-{}", num_id, crate::db::now_ms()));
     fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
 
-    let (ytdlp_exe, _) = find_ytdlp(explicit_ytdlp.as_deref())
+    let (ytdlp_exe, _) = find_ytdlp(explicit_ytdlp)
         .await
         .ok_or_else(|| {
             let _ = fs::remove_dir_all(&temp_dir);
             "yt-dlp not found. Please install yt-dlp.".to_string()
         })?;
-    let proxy = resolve_proxy(explicit_proxy.as_deref()).await;
+    let proxy = resolve_proxy(explicit_proxy).await;
+
+    if cancel.is_cancelled() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+    }
 
     // Build yt-dlp target: direct URL if available, else YouTube search query
     let query_target = if let Some(url) = source_url.filter(|u| u.starts_with("http")) {
@@ -507,18 +1308,45 @@ pub async fn resolve_track_audio(
     args.push("--".to_string());
     args.push(query_target);
 
-    let output = quiet_command(&ytdlp_exe)
-        .args(&args)
+    let mut cmd = quiet_command(&ytdlp_exe);
+    cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&temp_dir);
+            format!("Failed to spawn yt-dlp: {}", e)
+        })?;
+
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            // Dropping `wait_with_output()` drops `child` with `kill_on_drop(true)` -> instant SIGKILL/TerminateProcess
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+        }
+        res = child.wait_with_output() => {
+            res.map_err(|e| {
+                let _ = fs::remove_dir_all(&temp_dir);
+                format!("Failed waiting for yt-dlp: {}", e)
+            })?
+        }
+    };
+
+    if cancel.is_cancelled() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let _ = fs::remove_dir_all(&temp_dir);
-        return Err(format!("yt-dlp failed: {}", stderr.lines().last().unwrap_or("unknown error")));
+        return Err(format!(
+            "yt-dlp failed: {}",
+            stderr.lines().last().unwrap_or("unknown error")
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -559,17 +1387,32 @@ pub async fn resolve_track_audio(
             .as_ref()
             .map(|a| a.name.as_str())
             .unwrap_or("Cassette");
-        if let Some(tagged) = write_clean_tags_with_ffmpeg(
+        let ext = audio_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("m4a");
+        let tagged_out = audio_file.with_file_name(format!("tagged.{}", ext));
+        if let Some(tagged) = write_clean_tags_with_ffmpeg_cancellable(
             ff_exe,
             &audio_file,
+            &tagged_out,
             &track.name,
             &artist_names,
             album_name,
+            Some(cancel),
         )
         .await
         {
             audio_file = tagged;
+        } else if cancel.is_cancelled() {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
         }
+    }
+
+    if cancel.is_cancelled() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!("{} superseded by newer track", CANCELLED_ERR_PREFIX));
     }
 
     let saved_path = db.attach_audio_file(num_id, &audio_file, duration_ms, false)?;
@@ -849,4 +1692,44 @@ pub async fn run_link_import(
         "songId": num_id,
         "title": title
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_foreground_scopes_are_isolated() {
+        let tok_desktop_1 = CancelToken::new();
+        let tok_web_1 = CancelToken::new();
+        let tok_desktop_2 = CancelToken::new();
+
+        let _g1 = activate_foreground_track_scoped(
+            ForegroundScope::Desktop,
+            1001,
+            Some(tok_desktop_1.clone()),
+        );
+        let g_web = activate_foreground_track_scoped(
+            ForegroundScope::Web,
+            2001,
+            Some(tok_web_1.clone()),
+        );
+
+        assert!(!tok_desktop_1.is_cancelled());
+        assert!(!tok_web_1.is_cancelled());
+
+        // Switching desktop track must cancel previous desktop track, NOT web track
+        let _g2 = activate_foreground_track_scoped(
+            ForegroundScope::Desktop,
+            1002,
+            Some(tok_desktop_2.clone()),
+        );
+        assert!(tok_desktop_1.is_cancelled());
+        assert!(!tok_web_1.is_cancelled());
+        assert_eq!(current_playback_gen_scoped(ForegroundScope::Web), g_web);
+
+        // Clean up active foreground slots
+        activate_foreground_track_scoped(ForegroundScope::Desktop, 1002, None);
+        activate_foreground_track_scoped(ForegroundScope::Web, 2001, None);
+    }
 }

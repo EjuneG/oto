@@ -30,10 +30,22 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["deb", "appimage", "nsis"],
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERGREY2QkI1RTgwQzc2REEKUldUYWRnem90V3ZmMzVKOW1UUUduZndFMVdXUVdNYTRnNGdKVVUwRENVL1FxNHNjcDhxK092M2gK",
+      "endpoints": [
+        "https://github.com/EjuneG/oto/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

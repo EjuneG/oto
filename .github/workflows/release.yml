@@ -1,4 +1,4 @@
-name: Build & Release Windows
+name: Build & Release (Windows + Linux)
 
 on:
   push:
@@ -7,21 +7,30 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v2.0.0)'
-        required: false
-        default: 'v2.0.0'
+        description: 'Release tag name (e.g. v2.1.0)'
+        required: true
+        default: 'v2.1.0'
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Build Windows (NSIS)
+    name: Build Windows (NSIS + Updater)
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify signing key secret is configured
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "Missing GitHub Secret TAURI_SIGNING_PRIVATE_KEY. Upload ~/.tauri/oto.key via: gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/oto.key"
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -55,35 +64,155 @@ jobs:
           }
           '@ | Set-Content -Path "src-tauri/tauri.windows.ci.json" -Encoding UTF8
 
-      - name: Build Tauri Windows installer
-        shell: pwsh
-        run: npx tauri build --bundles nsis --config src-tauri/tauri.windows.ci.json
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: oto-windows-nsis
-          path: src-tauri/target/release/bundle/nsis/*.exe
-          if-no-files-found: error
-
-      - name: Publish GitHub Release
+      - name: Build Tauri Windows installer & signature
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --bundles nsis --config src-tauri/tauri.windows.ci.json
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: oto-windows-x86_64
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.exe.sig
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (AppImage + DEB + Updater)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify signing key secret is configured
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.0.0" }
-          $installers = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*.exe"
-          if (-not $installers) {
-            throw "No NSIS installer found!"
-          }
-          $exists = $true
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
-          if ($exists) {
-            gh release upload $tag $installers.FullName --clobber
-          } else {
-            gh release create $tag $installers.FullName `
-              --title "Oto $tag" `
-              --notes "Standalone Windows installer (NSIS, x64) with bundled yt-dlp.exe."
-          }
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "ERROR: Missing GitHub Secret TAURI_SIGNING_PRIVATE_KEY." >&2
+            exit 1
+          fi
+
+      - name: Install Linux Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            pkg-config \
+            file
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Linux AppImage & DEB
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        run: npx tauri build --bundles appimage,deb
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: oto-linux-x86_64
+          path: |
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/appimage/*.AppImage.sig
+            src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Dual-Platform Release & latest.json
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Extract release notes and generate latest.json
+        id: manifest
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "ERROR: Missing release tag" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          NOTES_FILE="release-artifacts/release_notes.txt"
+          PREV_TAG=""
+          if git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            git for-each-ref --format='%(contents)' "refs/tags/$TAG" > "$NOTES_FILE"
+            PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          else
+            PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          fi
+          if [ ! -s "$NOTES_FILE" ]; then
+            git log -1 --pretty=%B > "$NOTES_FILE"
+          fi
+
+          python3 scripts/build_latest_json.py \
+            --tag "$TAG" \
+            --repo "${{ github.repository }}" \
+            --artifacts-dir release-artifacts \
+            --notes-file "$NOTES_FILE" \
+            --prev-tag "$PREV_TAG" \
+            --output release-artifacts/latest.json \
+            --release-body-out release-artifacts/release_body.md \
+            --list-uploads-out release-artifacts/upload_list.txt
+
+          cat release-artifacts/latest.json
+          echo "--- RELEASE BODY ---"
+          cat release-artifacts/release_body.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+        run: |
+          mapfile -t ASSETS < release-artifacts/upload_list.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --notes-file release-artifacts/release_body.md
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Oto $TAG" \
+              --notes-file release-artifacts/release_body.md
+          fi

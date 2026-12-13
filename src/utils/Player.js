@@ -47,7 +47,30 @@ const excludeSaveKeys = [
   '_replaceTrackNonce',
   '_lastReplaceId',
   '_lastReplaceAt',
+  '_skipNextScrobble',
+  '_unmChecked',
+  '_unmAvailable',
+  'createdBlobRecords',
+  '_howler',
+  '_persistence',
 ];
+
+export const NON_PERSISTED_PLAYER_KEYS = new Set(excludeSaveKeys);
+export const IPC_RELEVANT_PLAYER_KEYS = new Set([
+  '_playing',
+  '_enabled',
+  '_repeatMode',
+  '_shuffle',
+  '_currentTrack',
+]);
+
+const SAVE_DEBOUNCE_MS = 600;
+const PROGRESS_CHECKPOINT_MS = 20_000;
+const VOLUME_MINI_THROTTLE_MS = 100;
+
+const CANCELLED_SENTINEL = '__OTO_CANCELLED__';
+let _preloadTimer = null;
+let _preloadRunNonce = 0;
 
 function setTitle(track) {
   document.title = track
@@ -103,6 +126,24 @@ export default class Player {
     this._howler = null;
     Object.defineProperty(this, '_howler', {
       enumerable: false,
+    });
+
+    // 持久化调度器内部状态（不可枚举，标记 __v_skip 避免 Vue 响应式代理包装，不序列化进 localStorage）
+    Object.defineProperty(this, '_persistence', {
+      value: {
+        __v_skip: true,
+        saveDirty: false,
+        saveTimer: null,
+        ipcScheduled: false,
+        volumeMiniTimer: null,
+        lastProgressSaved: null,
+        lastProgressSavedAt: Date.now(),
+        lastPlayingSent: null,
+        unloadBound: false,
+      },
+      enumerable: false,
+      writable: true,
+      configurable: true,
     });
 
     // init
@@ -168,7 +209,7 @@ export default class Player {
   set volume(volume) {
     this._self()._volume = volume;
     this._howler?.volume(volume);
-    this._sendMiniState();
+    this._scheduleVolumeMiniSync();
   }
   get list() {
     return this.shuffle ? this._shuffledList : this._list;
@@ -254,9 +295,44 @@ export default class Player {
     }
 
     this._setIntervals();
+
+    if (typeof window !== 'undefined' && !this._persistence.unloadBound) {
+      this._persistence.unloadBound = true;
+      const flush = () => this.flushLocalStorage(true);
+      window.addEventListener('beforeunload', flush);
+      window.addEventListener('pagehide', flush);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') {
+            this.flushLocalStorage(true);
+          }
+        });
+      }
+    }
+
+    // iOS PWA / Web Host: resync real <audio> state & lock-screen metadata when returning to foreground
+    if (!isTauriEnv() && typeof document !== 'undefined') {
+      const syncWebPlaybackState = () => {
+        if (document.visibilityState === 'hidden') return;
+        const actuallyPlaying = Boolean(this._howler?.playing());
+        if (actuallyPlaying !== this._playing) {
+          this._setPlaying(actuallyPlaying);
+        }
+        if (this._currentTrack?.name) {
+          this._updateMediaSessionMetaData(this._currentTrack);
+        }
+        this._updateMediaSessionPositionState();
+      };
+      document.addEventListener('visibilitychange', syncWebPlaybackState);
+      window.addEventListener('pageshow', syncWebPlaybackState);
+    }
   }
   _setPlaying(isPlaying) {
+    const unchanged =
+      this._playing === isPlaying &&
+      this._persistence.lastPlayingSent === isPlaying;
     this._self()._playing = isPlaying;
+    this._persistence.lastPlayingSent = isPlaying;
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
@@ -265,7 +341,9 @@ export default class Player {
     if (isCreateTray) {
       electronAPI?.send('updateTrayPlayState', this._playing);
     }
-    this._sendMiniState();
+    if (!unchanged) {
+      this._sendMiniState();
+    }
   }
   _setIntervals() {
     // 同步播放进度
@@ -274,9 +352,17 @@ export default class Player {
       const progress = this._howler.seek();
       // seek() 在 Howl 未加载时会返回 Howl 实例而非数字，需过滤
       if (typeof progress !== 'number') return;
-      // 通过 store.state.player 赋值，触发 Vue 3 响应式更新
-      store.state.player._progress = progress;
-      localStorage.setItem('playerCurrentTrackTime', progress);
+      const progressChanged = progress !== this._progress;
+      // 暂停且进度未变化时跳过多余的响应式写入、localStorage 与 IPC 广播
+      if (!this._playing && !progressChanged) return;
+      if (progressChanged) {
+        // 通过 store.state.player 赋值，触发 Vue 3 响应式更新
+        store.state.player._progress = progress;
+      }
+      // 播放中按检查点（>=20s）低频落盘进度；暂停与退页时同步 flush
+      if (this._playing) {
+        this._saveProgressToLocalStorage(progress, false);
+      }
       if (isCreateMpris) {
         electronAPI?.send('playerCurrentTrackTime', progress);
       }
@@ -408,6 +494,7 @@ export default class Player {
     Howler.unload(autoplay);
     // 切换音源时立即重置进度，通过 store 触发 Vue 响应式
     this._self()._progress = 0;
+    this._persistence.lastProgressSavedAt = Date.now();
     this._howler = new Howl({
       src: [source],
       volume: this.volume,
@@ -417,6 +504,38 @@ export default class Player {
       onend: () => {
         this._self()._nextTrackCallback();
       },
+    });
+    this._howler.on('play', () => {
+      this._self()._enabled = true;
+      this._setPlaying(true);
+      if (this._currentTrack?.name) {
+        setTitle(this._currentTrack);
+      }
+      this._updateMediaSessionPositionState();
+    });
+    this._howler.on('pause', () => {
+      this._setPlaying(false);
+      this._updateMediaSessionPositionState();
+    });
+    this._howler.on('load', durationSec => {
+      if (
+        typeof durationSec === 'number' &&
+        Number.isFinite(durationSec) &&
+        durationSec > 0 &&
+        (!this._currentTrack?.dt || this._currentTrack.dt <= 0)
+      ) {
+        const ms = Math.round(durationSec * 1000);
+        const self = this._self();
+        if (self._currentTrack) self._currentTrack.dt = ms;
+        if (this._currentTrack) this._currentTrack.dt = ms;
+      }
+      this._updateMediaSessionPositionState();
+    });
+    this._howler.on('playblocked', () => {
+      // iOS audio session interruption / temporary network drop:
+      // keep _howler & <audio>.src armed so Control Center or a tap resumes cleanly.
+      this._setPlaying(false);
+      this._updateMediaSessionPositionState();
     });
     this._howler.on('playerror', (_, errCode) => {
       console.error(`[Player] Howler playerror code: ${errCode}`);
@@ -626,6 +745,11 @@ export default class Player {
       if (isCurrent) {
         this._self()._buffering = false;
       }
+      const errMsg =
+        typeof err === 'string' ? err : err?.message || String(err || '');
+      if (errMsg.startsWith('CANCELLED:')) {
+        return CANCELLED_SENTINEL;
+      }
       console.error('[Player] resolve_track_audio error:', err);
       return null;
     }
@@ -651,6 +775,10 @@ export default class Player {
     }
     this._skipNextScrobble = false;
     const nonce = ++this._replaceTrackNonce;
+    if (_preloadTimer) {
+      clearTimeout(_preloadTimer);
+      _preloadTimer = null;
+    }
 
     // iOS PWA / Web Host mode: synchronously switch <audio>.src and call .play()
     // inside the exact same event loop tick as `ended` / `nexttrack` / `previoustrack`
@@ -676,7 +804,6 @@ export default class Player {
         String(id)
       )}`;
       this._playAudioSource(immediateStreamUrl, true);
-      this._cacheNextTrack();
     }
 
     return getTrackDetail(id)
@@ -703,9 +830,24 @@ export default class Player {
             setTitle(track);
           }
           // Audio is already loading/playing via `/__oto/audio/<id>`; resolve in background
-          // only to sync durationMs and preload the following track.
-          this._getAudioSource(track, false).catch(() => {});
-          this._cacheNextTrack();
+          // to sync durationMs, recover if `/__oto/audio/<id>` raced before DB upsert, and
+          // then preload upcoming tracks without competing against the active song.
+          this._getAudioSource(track, false)
+            .then(source => {
+              if (nonce !== this._replaceTrackNonce) return;
+              if (source === CANCELLED_SENTINEL) return;
+              if (
+                source &&
+                this._howler === null &&
+                track.id === this.currentTrackID
+              ) {
+                this._playAudioSource(source, autoplay);
+              }
+              if (source) {
+                this._cacheNextTrack(200);
+              }
+            })
+            .catch(() => {});
           return true;
         }
         return this._replaceCurrentTrackAudio(
@@ -734,6 +876,9 @@ export default class Player {
   ) {
     return this._getAudioSource(track)
       .then(source => {
+        if (source === CANCELLED_SENTINEL) {
+          return false;
+        }
         if (source) {
           let replaced = false;
           if (track.id === this.currentTrackID) {
@@ -741,7 +886,9 @@ export default class Player {
             replaced = true;
           }
           if (isCacheNextTrack) {
-            this._cacheNextTrack();
+            const isStreaming =
+              typeof source === 'string' && source.startsWith('otostream://');
+            this._cacheNextTrack(isStreaming ? 1200 : 200);
           }
           return replaced;
         } else {
@@ -811,15 +958,77 @@ export default class Player {
         return false;
       });
   }
-  _cacheNextTrack() {
-    let nextTrackID = this._getNextTrack()[0];
-    if (!nextTrackID) return;
-    getTrackDetail(nextTrackID).then(data => {
-      let track = data?.songs?.[0];
-      if (track) {
-        this._getAudioSource(track, true);
+  _getUpcomingTrackIDs(maxCount = 2) {
+    const ids = [];
+    const seen = new Set([this.currentTrackID]);
+    const pushId = id => {
+      if (id !== undefined && id !== null && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
       }
-    });
+    };
+
+    for (const id of this._playNextList || []) {
+      pushId(id);
+      if (ids.length >= maxCount) return ids;
+    }
+
+    const list = this.list || [];
+    if (list.length === 0) return ids;
+    let cursor = this.current;
+    for (let step = 0; step < maxCount && ids.length < maxCount; step++) {
+      let nextIdx = this._reversed ? cursor - 1 : cursor + 1;
+      if (nextIdx < 0 || nextIdx >= list.length) {
+        if (this.repeatMode === 'on') {
+          nextIdx = this._reversed ? list.length - 1 : 0;
+        } else {
+          break;
+        }
+      }
+      pushId(list[nextIdx]);
+      cursor = nextIdx;
+    }
+    return ids;
+  }
+  _cacheNextTrack(delayMs = 0) {
+    const nonce = this._replaceTrackNonce;
+    const runNonce = ++_preloadRunNonce;
+    if (_preloadTimer) {
+      clearTimeout(_preloadTimer);
+      _preloadTimer = null;
+    }
+    const runPreload = async () => {
+      _preloadTimer = null;
+      if (nonce !== this._replaceTrackNonce || runNonce !== _preloadRunNonce) {
+        return;
+      }
+      const upcomingIds = this._getUpcomingTrackIDs(2);
+      for (const nextTrackID of upcomingIds) {
+        if (nonce !== this._replaceTrackNonce || runNonce !== _preloadRunNonce) {
+          return;
+        }
+        try {
+          const data = await getTrackDetail(nextTrackID);
+          if (
+            nonce !== this._replaceTrackNonce ||
+            runNonce !== _preloadRunNonce
+          ) {
+            return;
+          }
+          const track = data?.songs?.[0];
+          if (track) {
+            await this._getAudioSource(track, true);
+          }
+        } catch {
+          // Low-priority preload failure is silently ignored
+        }
+      }
+    };
+    if (delayMs > 0) {
+      _preloadTimer = setTimeout(runPreload, delayMs);
+    } else {
+      runPreload();
+    }
   }
   _loadSelfFromLocalStorage() {
     const player = JSON.parse(localStorage.getItem('player'));
@@ -829,68 +1038,92 @@ export default class Player {
     }
   }
   _initMediaSession() {
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.setActionHandler('play', () => {
-        this._self().play();
-      });
-      navigator.mediaSession.setActionHandler('pause', () => {
-        this._self().pause();
-      });
-      navigator.mediaSession.setActionHandler('previoustrack', () => {
-        this._self().playPrevTrack();
-      });
-      navigator.mediaSession.setActionHandler('nexttrack', () => {
-        this._self().playNextTrack();
-      });
-      navigator.mediaSession.setActionHandler('stop', () => {
-        this._self().pause();
-      });
-      navigator.mediaSession.setActionHandler('seekto', event => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return;
+    }
+    const bindAction = (action, handler) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Unsupported action on this browser/WebKit version
+      }
+    };
+    bindAction('play', () => {
+      this._self().play();
+    });
+    bindAction('pause', () => {
+      this._self().pause();
+    });
+    bindAction('previoustrack', () => {
+      this._self().playPrevTrack();
+    });
+    bindAction('nexttrack', () => {
+      this._self().playNextTrack();
+    });
+    bindAction('stop', () => {
+      this._self().pause();
+    });
+    bindAction('seekto', event => {
+      if (typeof event?.seekTime === 'number' && Number.isFinite(event.seekTime)) {
         this._self().seek(event.seekTime);
         this._updateMediaSessionPositionState();
-      });
-      navigator.mediaSession.setActionHandler('seekbackward', event => {
-        this._self().seek(this.seek() - (event.seekOffset || 10));
-        this._updateMediaSessionPositionState();
-      });
-      navigator.mediaSession.setActionHandler('seekforward', event => {
-        this._self().seek(this.seek() + (event.seekOffset || 10));
-        this._updateMediaSessionPositionState();
-      });
-    }
+      }
+    });
+    bindAction('seekbackward', event => {
+      this._self().seek(Math.max(0, this.seek() - (event?.seekOffset || 10)));
+      this._updateMediaSessionPositionState();
+    });
+    bindAction('seekforward', event => {
+      this._self().seek(this.seek() + (event?.seekOffset || 10));
+      this._updateMediaSessionPositionState();
+    });
   }
   _updateMediaSessionMetaData(track) {
     // Ahead of the mediaSession guard on purpose: the mini player needs the
     // new track label even where mediaSession is unavailable.
     this._sendMiniState();
     this._sendMiniLyrics(track);
-    if ('mediaSession' in navigator === false) {
+    if (typeof navigator === 'undefined' || 'mediaSession' in navigator === false) {
       return;
     }
     this._initMediaSession();
-    let artists = (track.ar || track.artists || []).map(a => a.name);
+    const artists = (track.ar || track.artists || [])
+      .map(a => a?.name)
+      .filter(Boolean);
+    const albumObj = track.al || track.album || {};
+    const resolveArtworkUrl = size => {
+      const raw = resizeImage(albumObj.picUrl, size);
+      if (!isTauriEnv() && typeof window !== 'undefined' && raw) {
+        try {
+          return new URL(raw, window.location.origin).href;
+        } catch {
+          return raw;
+        }
+      }
+      return raw;
+    };
+    const artwork = [224, 512]
+      .map(size => ({
+        src: resolveArtworkUrl(size),
+        sizes: `${size}x${size}`,
+      }))
+      .filter(item => Boolean(item.src));
     const metadata = {
-      title: track.name,
-      artist: artists.join(','),
-      album: track.al.name,
-      artwork: [
-        {
-          src: resizeImage(track.al?.picUrl, 224),
-          type: 'image/jpg',
-          sizes: '224x224',
-        },
-        {
-          src: resizeImage(track.al?.picUrl, 512),
-          type: 'image/jpg',
-          sizes: '512x512',
-        },
-      ],
+      title: track.name || 'Oto',
+      artist: artists.join(', '),
+      album: albumObj.name || '',
+      artwork,
       length: this.currentTrackDuration,
       trackId: this.current,
       url: '/trackid/' + track.id,
     };
 
-    navigator.mediaSession.metadata = new window.MediaMetadata(metadata);
+    try {
+      navigator.mediaSession.metadata = new window.MediaMetadata(metadata);
+    } catch (err) {
+      console.warn('[Player] MediaMetadata update failed:', err);
+    }
+    this._updateMediaSessionPositionState();
     if (isCreateMpris) {
       this._updateMprisState(track, metadata);
     }
@@ -917,15 +1150,32 @@ export default class Player {
     });
   }
   _updateMediaSessionPositionState() {
-    if ('mediaSession' in navigator === false) {
+    if (typeof navigator === 'undefined' || 'mediaSession' in navigator === false) {
       return;
     }
     if ('setPositionState' in navigator.mediaSession) {
-      navigator.mediaSession.setPositionState({
-        duration: ~~(this.currentTrack.dt / 1000),
-        playbackRate: 1.0,
-        position: this.seek(),
-      });
+      const howlerDuration =
+        typeof this._howler?.duration === 'function'
+          ? this._howler.duration()
+          : 0;
+      const trackDuration =
+        Number.isFinite(howlerDuration) && howlerDuration > 0
+          ? howlerDuration
+          : Number(this.currentTrack?.dt || 0) / 1000;
+      if (!Number.isFinite(trackDuration) || trackDuration <= 0) return;
+      const rawPos = Number(this.seek());
+      const position = Number.isFinite(rawPos)
+        ? Math.max(0, Math.min(rawPos, trackDuration))
+        : 0;
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: trackDuration,
+          playbackRate: 1.0,
+          position,
+        });
+      } catch {
+        // Ignore transient invalid state on WebKit
+      }
     }
   }
   _nextTrackCallback() {
@@ -971,6 +1221,7 @@ export default class Player {
     let next = index;
     if (index === INDEX_IN_PLAY_NEXT) {
       this._playNextList.shift();
+      this.scheduleSaveToLocalStorage();
       next = this.current;
     }
     this.current = next;
@@ -988,10 +1239,61 @@ export default class Player {
     );
     return true;
   }
+  scheduleSaveToLocalStorage(delayMs = SAVE_DEBOUNCE_MS) {
+    const ps = this._persistence;
+    ps.saveDirty = true;
+    if (ps.saveTimer !== null) {
+      clearTimeout(ps.saveTimer);
+    }
+    ps.saveTimer = setTimeout(() => {
+      ps.saveTimer = null;
+      if (ps.saveDirty) {
+        this.saveSelfToLocalStorage();
+      }
+    }, delayMs);
+  }
+  _saveProgressToLocalStorage(progress = this._progress, force = false) {
+    if (typeof progress !== 'number' || !Number.isFinite(progress)) return;
+    const ps = this._persistence;
+    if (!force && ps.lastProgressSaved === progress) return;
+    const now = Date.now();
+    const elapsed = now - ps.lastProgressSavedAt;
+    if (
+      !force &&
+      ps.lastProgressSavedAt > 0 &&
+      elapsed >= 0 &&
+      elapsed < PROGRESS_CHECKPOINT_MS
+    ) {
+      return;
+    }
+    ps.lastProgressSaved = progress;
+    ps.lastProgressSavedAt = now;
+    localStorage.setItem('playerCurrentTrackTime', String(progress));
+  }
+  flushLocalStorage(forceProgress = true) {
+    const ps = this._persistence;
+    if (ps.saveDirty) {
+      this.saveSelfToLocalStorage();
+    }
+    if (
+      forceProgress &&
+      typeof this._progress === 'number' &&
+      Number.isFinite(this._progress) &&
+      ps.lastProgressSaved !== this._progress
+    ) {
+      this._saveProgressToLocalStorage(this._progress, true);
+    }
+  }
   saveSelfToLocalStorage() {
+    const ps = this._persistence;
+    if (ps.saveTimer !== null) {
+      clearTimeout(ps.saveTimer);
+      ps.saveTimer = null;
+    }
+    ps.saveDirty = false;
     let player = {};
     for (let [key, value] of Object.entries(this)) {
-      if (excludeSaveKeys.includes(key)) continue;
+      if (NON_PERSISTED_PLAYER_KEYS.has(key)) continue;
       player[key] = value;
     }
 
@@ -1001,6 +1303,15 @@ export default class Player {
   pause() {
     if (!this._howler) return;
     this._setPlaying(false);
+    this.flushLocalStorage(true);
+    if (!isTauriEnv()) {
+      // On Web / iOS PWA: pause synchronously without zeroing audio.volume,
+      // so Control Center / AirPods direct resume stays at full volume.
+      this._howler.pause();
+      setTitle(null);
+      this._updateMediaSessionPositionState();
+      return;
+    }
     this._howler.once('fade', () => {
       this._howler?.pause();
       this._setPlaying(false);
@@ -1023,6 +1334,13 @@ export default class Player {
 
     this._howler.volume(this.volume);
     this._self()._enabled = true;
+
+    if (!isTauriEnv()) {
+      this._setPlaying(true);
+      this._howler.play();
+      return;
+    }
+
     this._setPlaying(true);
 
     this._howler.once('play', () => {
@@ -1150,9 +1468,30 @@ export default class Player {
   }
   addTrackToPlayNext(trackID, playNow = false) {
     this._self()._playNextList.push(trackID);
+    this.scheduleSaveToLocalStorage();
     if (playNow) {
       this.playNextTrack();
     }
+  }
+  _scheduleVolumeMiniSync(delayMs = VOLUME_MINI_THROTTLE_MS) {
+    const ps = this._persistence;
+    if (ps.volumeMiniTimer !== null) {
+      clearTimeout(ps.volumeMiniTimer);
+    }
+    ps.volumeMiniTimer = setTimeout(() => {
+      ps.volumeMiniTimer = null;
+      this._sendMiniState();
+    }, delayMs);
+  }
+  scheduleSendSelfToIpcMain() {
+    if (process.env.IS_ELECTRON !== true) return;
+    const ps = this._persistence;
+    if (ps.ipcScheduled) return;
+    ps.ipcScheduled = true;
+    queueMicrotask(() => {
+      ps.ipcScheduled = false;
+      this.sendSelfToIpcMain();
+    });
   }
   sendSelfToIpcMain() {
     if (process.env.IS_ELECTRON !== true) return false;
@@ -1194,5 +1533,6 @@ export default class Player {
   }
   removeTrackFromQueue(index) {
     this._self()._playNextList.splice(index, 1);
+    this.scheduleSaveToLocalStorage();
   }
 }

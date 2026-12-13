@@ -11,6 +11,7 @@
       v-if="!isAlbum"
       :src="imgUrl"
       loading="lazy"
+      decoding="async"
       :class="{ hover: focus }"
       @click.stop="playTrack"
       @error="handleCoverError"
@@ -176,7 +177,7 @@ export default {
         this.track?.al?.picUrl ??
         this.track?.album?.picUrl ??
         '/img/cover-blank.svg';
-      return resizeImage(image, 224);
+      return resizeImage(image, 96);
     },
     artists() {
       const { ar, artists } = this.track;

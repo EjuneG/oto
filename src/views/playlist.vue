@@ -60,14 +60,25 @@
       </div>
 
       <div class="header-info">
-        <span class="region-label mono-stamp">PLAYLIST</span>
+        <div class="header-eyebrow">
+          <span class="region-label mono-stamp">PLAYLIST</span>
+          <span v-if="playlist.pinned" class="eyebrow-pin mono-stamp">PINNED</span>
+          <span
+            v-for="tag in effectiveTags"
+            :key="tag"
+            class="eyebrow-tag mono-stamp"
+            @click="openTagEditor"
+          >
+            {{ tag }}
+          </span>
+        </div>
         <div v-if="isRenaming" class="rename-bar">
           <input
             ref="renameInput"
             v-model="renameTitle"
             type="text"
             class="rename-input"
-            maxlength="40"
+            maxlength="80"
             @keydown.enter.prevent="confirmRename"
             @keydown.esc.prevent="cancelRename"
           />
@@ -94,7 +105,99 @@
         >
           {{ playlist.name }}
         </h1>
-        <div class="page-meta mono-stamp">{{ filteredTracks.length }} TRACKS</div>
+
+        <div v-if="isEditingDesc" class="desc-edit-bar">
+          <textarea
+            ref="descInput"
+            v-model="descDraft"
+            rows="2"
+            class="desc-textarea"
+            maxlength="400"
+            placeholder="写一点听感、代表艺人或场景备注…"
+            @keydown.ctrl.enter.prevent="confirmDesc"
+            @keydown.meta.enter.prevent="confirmDesc"
+            @keydown.esc.prevent="cancelDesc"
+          ></textarea>
+          <div class="desc-edit-actions">
+            <button
+              type="button"
+              class="btn-hardware btn-play btn-compact"
+              @click="confirmDesc"
+            >
+              <span>SAVE</span>
+            </button>
+            <button
+              type="button"
+              class="btn-hardware btn-secondary btn-compact"
+              @click="cancelDesc"
+            >
+              <span>CANCEL</span>
+            </button>
+          </div>
+        </div>
+        <p
+          v-else-if="playlist.description"
+          class="page-desc"
+          title="点击编辑简介"
+          @click="startEditDesc"
+        >
+          {{ playlist.description }}
+        </p>
+
+        <div class="page-meta mono-stamp">
+          <span>{{ filteredTracks.length }} TRACKS</span>
+          <span v-if="totalDurationLabel"> · {{ totalDurationLabel }}</span>
+        </div>
+
+        <div v-if="isEditingTags" class="detail-tag-editor">
+          <div class="tag-presets">
+            <button
+              v-for="preset in presetTags"
+              :key="preset"
+              type="button"
+              class="tag-chip mono-stamp"
+              :class="{ on: tagDraftPresets.includes(preset) }"
+              @click="toggleTagPreset(preset)"
+            >
+              {{ preset }}
+            </button>
+            <button
+              type="button"
+              class="tag-chip tag-chip--ghost mono-stamp"
+              @click="resetAutoTags"
+            >
+              AUTO
+            </button>
+          </div>
+          <div class="tag-input-row">
+            <input
+              ref="detailTagInput"
+              v-model="tagDraftCustom"
+              type="text"
+              class="tag-input"
+              :placeholder="
+                $t('library.customTagPlaceholder') ||
+                '自定义标签，逗号分隔 (如 DRIVE, WORKOUT)'
+              "
+              @keydown.enter.prevent="saveDetailTags"
+              @keydown.esc.prevent="isEditingTags = false"
+            />
+            <button
+              type="button"
+              class="btn-hardware btn-play btn-compact"
+              @click="saveDetailTags"
+            >
+              <span>SAVE</span>
+            </button>
+            <button
+              type="button"
+              class="btn-hardware btn-secondary btn-compact"
+              @click="isEditingTags = false"
+            >
+              <span>✕</span>
+            </button>
+          </div>
+        </div>
 
         <div class="actions-row">
           <div class="actions">
@@ -105,6 +208,28 @@
             <button class="btn-hardware btn-secondary" @click="playPlaylist(true)">
               <svg-icon icon-class="shuffle" />
               <span>{{ $t('player.shuffle') }}</span>
+            </button>
+            <button
+              class="btn-hardware btn-secondary"
+              :class="{ 'btn-active': playlist.pinned }"
+              @click="togglePin"
+            >
+              <svg-icon :icon-class="playlist.pinned ? 'pin-filled' : 'pin'" />
+              <span>{{ playlist.pinned ? 'PINNED' : 'PIN' }}</span>
+            </button>
+            <button
+              class="btn-hardware btn-secondary"
+              :class="{ 'btn-active': isEditingTags }"
+              @click="openTagEditor"
+            >
+              <span>TAGS</span>
+            </button>
+            <button
+              v-if="!playlist.description && !isEditingDesc"
+              class="btn-hardware btn-secondary"
+              @click="startEditDesc"
+            >
+              <span>NOTES</span>
             </button>
             <button
               class="btn-hardware btn-secondary"
@@ -169,11 +294,14 @@ import {
   getPlaylistDetail,
   deletePlaylist,
   renamePlaylist,
+  updatePlaylistMeta,
 } from '@/api/playlist';
 import { getTrackDetail } from '@/api/track';
 import NProgress from 'nprogress';
 import { resizeImage } from '@/utils/filters';
 import TrackList from '@/components/TrackList.vue';
+
+const PRESET_TAGS = ['FOCUS', 'GROOVE', 'NIGHT', 'SLEEP', 'CHILL', 'WORKOUT'];
 
 export default {
   name: 'Playlist',
@@ -184,9 +312,16 @@ export default {
   data() {
     return {
       show: false,
+      presetTags: PRESET_TAGS,
       playlist: {
         id: 0,
         name: '',
+        description: '',
+        pinned: false,
+        tags: [],
+        inferredTags: [],
+        tagsCustom: false,
+        totalDurationMs: 0,
         coverImgUrl: '',
         trackCount: 0,
         trackIds: [],
@@ -196,6 +331,11 @@ export default {
       failedCoverUrls: [],
       isRenaming: false,
       renameTitle: '',
+      isEditingDesc: false,
+      descDraft: '',
+      isEditingTags: false,
+      tagDraftPresets: [],
+      tagDraftCustom: '',
     };
   },
   computed: {
@@ -261,6 +401,24 @@ export default {
         return [uniqueCovers[0]];
       }
       return [];
+    },
+    effectiveTags() {
+      if (this.playlist?.tagsCustom) {
+        return Array.isArray(this.playlist.tags) ? this.playlist.tags : [];
+      }
+      if (Array.isArray(this.playlist?.tags) && this.playlist.tags.length > 0) {
+        return this.playlist.tags;
+      }
+      return Array.isArray(this.playlist?.inferredTags)
+        ? this.playlist.inferredTags
+        : [];
+    },
+    totalDurationLabel() {
+      const totalMs =
+        this.playlist?.totalDurationMs ||
+        this.tracks.reduce((acc, t) => acc + (t?.dt || 0), 0);
+      if (!totalMs || totalMs < 60_000) return '';
+      return `${Math.round(totalMs / 60_000)} MIN`;
     },
     filteredTracks() {
       if (!this.filterKeywords.trim()) return this.tracks;
@@ -331,6 +489,8 @@ export default {
       }, 800);
       this.show = false;
       this.isRenaming = false;
+      this.isEditingDesc = false;
+      this.isEditingTags = false;
       this.scrollToMain({ top: 0 });
 
       getPlaylistDetail(id, true)
@@ -407,6 +567,116 @@ export default {
     cancelRename() {
       this.isRenaming = false;
       this.renameTitle = '';
+    },
+    startEditDesc() {
+      if (this.isLikeSongsPage) return;
+      this.descDraft = this.playlist.description || '';
+      this.isEditingDesc = true;
+      this.$nextTick(() => {
+        this.$refs.descInput?.focus();
+      });
+    },
+    cancelDesc() {
+      this.isEditingDesc = false;
+      this.descDraft = '';
+    },
+    confirmDesc() {
+      const next = (this.descDraft || '').trim();
+      this.isEditingDesc = false;
+      if (next === (this.playlist.description || '').trim()) return;
+      updatePlaylistMeta({ id: this.playlist.id, description: next })
+        .then(res => {
+          if (res.code === 200 || res.ok) {
+            this.playlist.description = next;
+            this.$store.dispatch('fetchLikedPlaylist');
+            this.showToast(
+              this.$t('toast.descriptionUpdated') || '已更新歌单简介'
+            );
+          }
+        })
+        .catch(() => {
+          this.showToast('Failed to update description');
+        });
+    },
+    togglePin() {
+      if (this.isLikeSongsPage) return;
+      const next = !this.playlist.pinned;
+      updatePlaylistMeta({ id: this.playlist.id, pinned: next })
+        .then(res => {
+          if (res.code === 200 || res.ok) {
+            this.playlist.pinned = next;
+            this.$store.dispatch('fetchLikedPlaylist');
+            this.showToast(
+              next
+                ? this.$t('toast.pinned') || '已置顶歌单'
+                : this.$t('toast.unpinned') || '已取消置顶'
+            );
+          }
+        })
+        .catch(() => {
+          this.showToast('Failed to update pin');
+        });
+    },
+    openTagEditor() {
+      if (this.isLikeSongsPage) return;
+      if (this.isEditingTags) {
+        this.isEditingTags = false;
+        return;
+      }
+      const cur = this.effectiveTags;
+      this.tagDraftPresets = cur.filter(t => this.presetTags.includes(t));
+      this.tagDraftCustom = cur
+        .filter(t => !this.presetTags.includes(t))
+        .join(', ');
+      this.isEditingTags = true;
+      this.$nextTick(() => {
+        this.$refs.detailTagInput?.focus();
+      });
+    },
+    toggleTagPreset(tag) {
+      if (this.tagDraftPresets.includes(tag)) {
+        this.tagDraftPresets = this.tagDraftPresets.filter(t => t !== tag);
+      } else {
+        this.tagDraftPresets = [...this.tagDraftPresets, tag];
+      }
+    },
+    saveDetailTags() {
+      const extras = (this.tagDraftCustom || '')
+        .split(/[,，、/;]+/)
+        .map(s => s.trim().replace(/^#/, '').toUpperCase())
+        .filter(Boolean);
+      const merged = Array.from(new Set([...this.tagDraftPresets, ...extras]));
+      const payload = merged.length > 0 ? merged.join(',') : '-';
+      this.isEditingTags = false;
+      updatePlaylistMeta({ id: this.playlist.id, tags: payload })
+        .then(res => {
+          if (res.code === 200 || res.ok) {
+            this.playlist.tags = merged;
+            this.playlist.tagsCustom = true;
+            this.playlist.inferredTags = [];
+            this.$store.dispatch('fetchLikedPlaylist');
+            this.showToast(this.$t('toast.tagsUpdated') || '已更新场景标签');
+          }
+        })
+        .catch(() => {
+          this.showToast('Failed to update tags');
+        });
+    },
+    resetAutoTags() {
+      this.isEditingTags = false;
+      updatePlaylistMeta({ id: this.playlist.id, tags: '' })
+        .then(res => {
+          if (res.code === 200 || res.ok) {
+            this.loadData(this.playlistId);
+            this.$store.dispatch('fetchLikedPlaylist');
+            this.showToast(
+              this.$t('toast.tagsReset') || '已恢复自动场景识别'
+            );
+          }
+        })
+        .catch(() => {
+          this.showToast('Failed to reset tags');
+        });
     },
     confirmRename() {
       if (!this.isRenaming) return;
@@ -562,6 +832,168 @@ export default {
     display: flex;
     flex-direction: column;
 
+    .header-eyebrow {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+
+      .region-label {
+        margin-bottom: 0;
+      }
+
+      .eyebrow-pin {
+        font-size: 10px;
+        letter-spacing: 0.1em;
+        padding: 1px 6px;
+        border-radius: 3px;
+        background: var(--tape-orange-soft);
+        color: var(--tape-orange);
+      }
+
+      .eyebrow-tag {
+        font-size: 10px;
+        letter-spacing: 0.08em;
+        padding: 1px 6px;
+        border-radius: 3px;
+        border: 1px solid var(--housing-hairline);
+        background: var(--housing-elev);
+        color: var(--ink-mid);
+        cursor: pointer;
+        transition: color var(--motion-fast) var(--ease-out),
+          border-color var(--motion-fast) var(--ease-out);
+
+        &:hover {
+          color: var(--ink-strong);
+          border-color: var(--ink-soft);
+        }
+      }
+    }
+
+    .page-desc {
+      margin: 2px 0 10px;
+      max-width: 68ch;
+      font-family: var(--font-sans);
+      font-size: 0.875rem;
+      line-height: 1.55;
+      color: var(--ink-mid);
+      cursor: pointer;
+      transition: color var(--motion-fast) var(--ease-out);
+
+      &:hover {
+        color: var(--ink-strong);
+      }
+    }
+
+    .desc-edit-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin: 4px 0 12px;
+      max-width: 560px;
+
+      .desc-textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--tape-orange);
+        background: var(--housing-elev);
+        color: var(--ink-strong);
+        font-family: var(--font-sans);
+        font-size: 0.875rem;
+        line-height: 1.5;
+        resize: vertical;
+        outline: none;
+      }
+
+      .desc-edit-actions {
+        display: flex;
+        gap: 8px;
+      }
+    }
+
+    .detail-tag-editor {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 480px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+      border-radius: 6px;
+      background: var(--housing-elev);
+      border: 1px solid var(--housing-hairline);
+
+      .tag-presets {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .tag-chip {
+        padding: 3px 8px;
+        border-radius: 4px;
+        font-size: 10.5px;
+        letter-spacing: 0.08em;
+        color: var(--ink-mid);
+        background: var(--housing-base);
+        border: 1px solid var(--housing-hairline);
+        cursor: pointer;
+
+        &:hover {
+          color: var(--ink-strong);
+          border-color: var(--ink-soft);
+        }
+
+        &.on {
+          background: var(--tape-orange);
+          color: var(--tape-orange-ink);
+          border-color: var(--tape-orange);
+        }
+
+        &--ghost {
+          color: var(--ink-soft);
+          border-style: dashed;
+        }
+      }
+
+      .tag-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .tag-input {
+        flex: 1;
+        min-width: 0;
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 5px;
+        border: 1px solid var(--housing-hairline);
+        background: var(--housing-base);
+        color: var(--ink-strong);
+        font-family: var(--font-sans);
+        font-size: 12.5px;
+        outline: none;
+
+        &:focus {
+          border-color: var(--tape-orange);
+        }
+      }
+    }
+
+    .btn-compact {
+      height: 30px;
+      padding: 0 12px;
+      font-size: 11px;
+    }
+
+    .btn-active {
+      color: var(--tape-orange);
+      border-color: var(--tape-orange);
+    }
+
     .region-label {
       align-self: flex-start;
       margin-bottom: 6px;
@@ -637,7 +1069,8 @@ export default {
     .actions {
       display: flex;
       align-items: center;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 10px;
     }
   }
 }

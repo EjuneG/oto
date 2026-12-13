@@ -7,3 +7,6 @@ src-tauri/gen/
 *.log
 .env.local
 .env.*.local
+__pycache__/
+*.pyc
+ai/

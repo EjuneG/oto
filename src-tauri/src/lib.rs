@@ -6,6 +6,9 @@ pub mod mini_window;
 pub mod mpris;
 pub mod providers;
 pub mod scanner;
+pub mod stream_resolver;
+pub mod streaming;
+pub mod updater;
 pub mod web_server;
 pub mod ytdlp;
 
@@ -16,21 +19,209 @@ use mini_window::MiniPlayerState;
 use mpris::MprisManager;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use updater::UpdaterState;
 use web_server::{WebContext, WebHostManager, DEFAULT_WEB_PORT};
 use ytdlp::ImportJobs;
+
+pub const DEFAULT_PLAYER_STATE_CHECKPOINT_SECS: u64 = 30;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlayerStateSignature {
+    track_id: Option<String>,
+    playing: bool,
+    repeat_mode: String,
+    shuffle: bool,
+}
+
+fn extract_player_state_signature(payload: &Value) -> PlayerStateSignature {
+    let track_id = payload
+        .get("track")
+        .and_then(|t| t.get("id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+    let playing = payload
+        .get("playing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let repeat_mode = payload
+        .get("repeatMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("off")
+        .to_string();
+    let shuffle = payload
+        .get("shuffle")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    PlayerStateSignature {
+        track_id,
+        playing,
+        repeat_mode,
+        shuffle,
+    }
+}
+
+fn extract_player_progress(payload: &Value) -> f64 {
+    payload
+        .get("progress")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn extract_player_volume(payload: &Value) -> f64 {
+    payload
+        .get("volume")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+}
+
+struct PlayerStatePersisterInner {
+    last_persisted_sig: Option<PlayerStateSignature>,
+    last_persisted_progress: f64,
+    last_persisted_volume: f64,
+    last_persisted_at: Option<Instant>,
+    pending_payload: Option<Value>,
+    dirty: bool,
+    write_count: u64,
+}
+
+/// Decouples SQLite `kv_store` persistence (`last_player_state`) from high-frequency
+/// 1Hz `mini:player-state` IPC ticks while keeping Mini Window & MPRIS updates live.
+///
+/// Writes immediately on structural changes (track ID, play/pause, repeat, shuffle),
+/// periodically on checkpoint intervals (default 30s) when progress advances, and on
+/// explicit `flush()` during window close / graceful app exit.
+pub struct PlayerStatePersister {
+    checkpoint_interval: Duration,
+    inner: Mutex<PlayerStatePersisterInner>,
+}
+
+impl Default for PlayerStatePersister {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(DEFAULT_PLAYER_STATE_CHECKPOINT_SECS))
+    }
+}
+
+impl PlayerStatePersister {
+    pub fn new(checkpoint_interval: Duration) -> Self {
+        Self {
+            checkpoint_interval,
+            inner: Mutex::new(PlayerStatePersisterInner {
+                last_persisted_sig: None,
+                last_persisted_progress: 0.0,
+                last_persisted_volume: 1.0,
+                last_persisted_at: None,
+                pending_payload: None,
+                dirty: false,
+                write_count: 0,
+            }),
+        }
+    }
+
+    pub fn on_player_state(&self, db: &Database, payload: &Value) -> bool {
+        self.on_player_state_at(db, payload, Instant::now())
+    }
+
+    pub fn on_player_state_at(&self, db: &Database, payload: &Value, now: Instant) -> bool {
+        let sig = extract_player_state_signature(payload);
+        let progress = extract_player_progress(payload);
+        let volume = extract_player_volume(payload);
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let structural_changed = guard.last_persisted_sig.as_ref() != Some(&sig);
+        let progress_changed = (progress - guard.last_persisted_progress).abs() >= 0.5;
+        let volume_changed = (volume - guard.last_persisted_volume).abs() >= 0.005;
+        let checkpoint_elapsed = guard
+            .last_persisted_at
+            .map(|ts| now.saturating_duration_since(ts) >= self.checkpoint_interval)
+            .unwrap_or(true);
+
+        if structural_changed || (checkpoint_elapsed && (progress_changed || volume_changed)) {
+            if let Ok(serialized) = serde_json::to_string(payload) {
+                db.set_kv("last_player_state", &serialized);
+                guard.last_persisted_sig = Some(sig);
+                guard.last_persisted_progress = progress;
+                guard.last_persisted_volume = volume;
+                guard.last_persisted_at = Some(now);
+                guard.pending_payload = None;
+                guard.dirty = false;
+                guard.write_count += 1;
+                return true;
+            }
+            return false;
+        }
+
+        if (progress - guard.last_persisted_progress).abs() >= 0.01 || volume_changed {
+            guard.pending_payload = Some(payload.clone());
+            guard.dirty = true;
+        }
+        false
+    }
+
+    pub fn flush(&self, db: &Database) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.dirty {
+            return false;
+        }
+        let Some(payload) = guard.pending_payload.take() else {
+            guard.dirty = false;
+            return false;
+        };
+        if let Ok(serialized) = serde_json::to_string(&payload) {
+            db.set_kv("last_player_state", &serialized);
+            guard.last_persisted_sig = Some(extract_player_state_signature(&payload));
+            guard.last_persisted_progress = extract_player_progress(&payload);
+            guard.last_persisted_volume = extract_player_volume(&payload);
+            guard.last_persisted_at = Some(Instant::now());
+            guard.dirty = false;
+            guard.write_count += 1;
+            return true;
+        }
+        guard.dirty = false;
+        false
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dirty
+    }
+
+    pub fn write_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_count
+    }
+}
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub audio: AudioEngine,
     pub jobs: Arc<ImportJobs>,
     pub mini: MiniPlayerState,
+    pub player_state_persister: PlayerStatePersister,
     pub covers: Arc<CoverFetcher>,
     pub web_host: Arc<WebHostManager>,
     pub mpris: Arc<MprisManager>,
+    pub updater: Arc<UpdaterState>,
 }
 
 #[tauri::command]
@@ -76,12 +267,14 @@ async fn resolve_track_audio(
     yt_dlp_exe: Option<String>,
     preload: Option<bool>,
 ) -> Result<Value, String> {
-    ytdlp::resolve_track_audio(
-        &state.db,
+    let is_preload = preload.unwrap_or(false);
+    ytdlp::resolve_track_audio_arc(
+        Arc::clone(&state.db),
         track,
         proxy_uri,
         yt_dlp_exe,
-        preload.unwrap_or(false),
+        is_preload,
+        is_preload, // Desktop foreground streams at 32KB; preload archives cleanly in background
     )
     .await
 }
@@ -100,6 +293,39 @@ fn clear_lru_cache(state: State<'_, AppState>) -> Result<(), String> {
 fn set_cache_limit(state: State<'_, AppState>, limit_mb: Option<u64>) -> Result<(), String> {
     state.db.set_cache_limit_mb(limit_mb);
     Ok(())
+}
+
+// ----------------------------------------------------------------------------
+// App Updater Commands
+// ----------------------------------------------------------------------------
+
+#[tauri::command]
+fn updater_get_info(state: State<'_, AppState>) -> updater::AppUpdateInfo {
+    updater::get_app_info(&state.db)
+}
+
+#[tauri::command]
+async fn updater_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<updater::UpdateCheckResponse, String> {
+    Ok(updater::check_for_update(&app, &state.updater, &state.db).await)
+}
+
+#[tauri::command]
+async fn updater_install(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    updater::install_pending_update(&app, &state.updater).await
+}
+
+#[tauri::command]
+fn updater_skip_version(state: State<'_, AppState>, version: String) -> Result<(), String> {
+    updater::set_skipped_version(&state.db, &version);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
 }
 
 // ----------------------------------------------------------------------------
@@ -248,9 +474,9 @@ fn ipc_send(
             if let Ok(mut guard) = state.mini.last_state.lock() {
                 *guard = Some(payload.clone());
             }
-            if let Ok(serialized) = serde_json::to_string(&payload) {
-                state.db.set_kv("last_player_state", &serialized);
-            }
+            state
+                .player_state_persister
+                .on_player_state(&state.db, &payload);
             state
                 .mpris
                 .update_from_player_state(&state.db, &state.covers, &payload);
@@ -507,12 +733,62 @@ pub async fn handle_api_request_with_source(
         }
         "/playlist/update" | "/playlist/rename" | "/playlist/name/update" => {
             let pid = param_i64(&params, "id", 0);
-            let name = param_str(&params, "name");
-            db.rename_playlist(pid, &name)?;
+            let name_opt = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let desc_opt = params.get("description").and_then(|v| v.as_str());
+            let pinned_opt = params.get("pinned").and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_i64().map(|n| n != 0))
+                    .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+            });
+            let tags_opt = params.get("tags").and_then(|v| v.as_str());
+            db.update_playlist_meta(pid, name_opt, desc_opt, pinned_opt, tags_opt)?;
             Ok(json!({
                 "code": 200,
                 "id": pid,
-                "name": name.trim()
+                "name": name_opt.map(|s| s.trim()).unwrap_or("")
+            }))
+        }
+        "/playlist/reorder" => {
+            let raw_items: Option<Value> = params.get("items").and_then(|v| {
+                if v.is_array() {
+                    Some(v.clone())
+                } else if let Some(s) = v.as_str() {
+                    serde_json::from_str::<Value>(s).ok()
+                } else {
+                    None
+                }
+            });
+            let mut entries: Vec<(i64, Option<bool>)> = Vec::new();
+            if let Some(arr) = raw_items.and_then(|v| v.as_array().cloned()) {
+                for item in arr {
+                    if let Some(pid) = item.as_i64() {
+                        entries.push((pid, None));
+                    } else if let Some(obj) = item.as_object() {
+                        let pid = obj
+                            .get("id")
+                            .and_then(|v| {
+                                v.as_i64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                            })
+                            .unwrap_or(0);
+                        if pid > 0 {
+                            let pinned_opt = obj.get("pinned").and_then(|v| {
+                                v.as_bool()
+                                    .or_else(|| v.as_i64().map(|n| n != 0))
+                                    .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+                            });
+                            entries.push((pid, pinned_opt));
+                        }
+                    }
+                }
+            }
+            db.reorder_playlists(&entries)?;
+            Ok(json!({
+                "code": 200,
+                "count": entries.len()
             }))
         }
         "/playlist/tracks" => {
@@ -764,6 +1040,9 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = app.emit("previous", Value::Null);
             }
             "quit" => {
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.player_state_persister.flush(&st.db);
+                }
                 app.exit(0);
             }
             _ => {}
@@ -796,6 +1075,7 @@ pub fn run() {
     let protocol_covers = Arc::clone(&cover_fetcher);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("otocover", move |_ctx, req, responder| {
             protocol_covers.handle_protocol_request(req, responder);
         })
@@ -804,6 +1084,12 @@ pub fn run() {
             if let Some(saved_proxy) = db.get_kv("proxy_uri").filter(|s| !s.trim().is_empty()) {
                 ytdlp::set_configured_proxy(Some(saved_proxy));
             }
+            // Clean any stale `.staging/` partial stream files from previous crash & pre-warm YouTube visitorData
+            let staging_base = db.base_dir.clone();
+            tauri::async_runtime::spawn(async move {
+                streaming::cleanup_staging_dir(&staging_base);
+            });
+            stream_resolver::prewarm_visitor_data();
             // Auto-merge from Cloud Vault snapshot on startup if a configured/detected Vault exists
             let boot_db = Arc::clone(&db);
             let boot_app = app.handle().clone();
@@ -836,6 +1122,7 @@ pub fn run() {
             let audio = AudioEngine::new(app.handle().clone());
             let jobs = Arc::new(ImportJobs::default());
             let web_host = Arc::new(WebHostManager::new(web_enabled, web_port));
+            let updater = Arc::new(UpdaterState::default());
 
             let web_ctx = WebContext {
                 db: Arc::clone(&db),
@@ -856,9 +1143,11 @@ pub fn run() {
                 audio,
                 jobs,
                 mini,
+                player_state_persister: PlayerStatePersister::default(),
                 covers: Arc::clone(&cover_fetcher),
                 web_host,
                 mpris,
+                updater,
             });
 
             let _ = setup_tray(app.handle());
@@ -873,6 +1162,14 @@ pub fn run() {
                     if let Some(st) = app.try_state::<AppState>() {
                         mini_window::exit_mini(app, &st.db);
                     }
+                }
+            } else if matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            ) {
+                let app = window.app_handle();
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.player_state_persister.flush(&st.db);
                 }
             }
         })
@@ -894,10 +1191,138 @@ pub fn run() {
             local_rescan,
             web_host_status,
             web_host_configure,
+            updater_get_info,
+            updater_check,
+            updater_install,
+            updater_skip_version,
+            open_external_url,
             ipc_send,
             ipc_invoke,
             api_request,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Oto Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Oto Tauri application")
+        .run(|app_handle, event| {
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.player_state_persister.flush(&st.db);
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod player_state_persister_tests {
+    use super::*;
+
+    fn temp_db(tag: &str) -> (Database, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "oto_persister_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            db::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let database = Database::init_at(dir.clone()).expect("init temp db");
+        (database, dir)
+    }
+
+    fn state_payload(
+        track_id: &str,
+        progress: f64,
+        playing: bool,
+        repeat: &str,
+        shuffle: bool,
+    ) -> Value {
+        json!({
+            "playing": playing,
+            "progress": progress,
+            "duration": 240.0,
+            "repeatMode": repeat,
+            "shuffle": shuffle,
+            "volume": 0.8,
+            "track": {
+                "id": track_id,
+                "name": format!("Track {}", track_id),
+            }
+        })
+    }
+
+    #[test]
+    fn test_60s_continuous_playback_throttles_sqlite_writes() {
+        let (db, dir) = temp_db("60s");
+        let persister = PlayerStatePersister::default();
+        let base = Instant::now();
+
+        for sec in 0..60u64 {
+            let p = state_payload("t1", sec as f64, true, "off", false);
+            persister.on_player_state_at(&db, &p, base + Duration::from_secs(sec));
+        }
+        // Only t=0s (initial) and t=30s (checkpoint) should have written to SQLite
+        assert_eq!(persister.write_count(), 2);
+        assert!(persister.is_dirty());
+
+        // Flush on graceful exit persists exact latest progress (59.0)
+        assert!(persister.flush(&db));
+        assert_eq!(persister.write_count(), 3);
+        assert!(!persister.is_dirty());
+        assert!(!persister.flush(&db));
+
+        let saved: Value =
+            serde_json::from_str(&db.get_kv("last_player_state").unwrap()).unwrap();
+        assert_eq!(saved["progress"].as_f64(), Some(59.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_structural_changes_write_immediately_and_paused_ticks_skip() {
+        let (db, dir) = temp_db("struct");
+        let persister = PlayerStatePersister::default();
+        let base = Instant::now();
+
+        // Initial write
+        assert!(persister.on_player_state_at(
+            &db,
+            &state_payload("t1", 10.0, true, "off", false),
+            base
+        ));
+        // Track switch writes immediately even 1s later
+        assert!(persister.on_player_state_at(
+            &db,
+            &state_payload("t2", 0.0, true, "off", false),
+            base + Duration::from_secs(1)
+        ));
+        // Repeat mode toggle writes immediately
+        assert!(persister.on_player_state_at(
+            &db,
+            &state_payload("t2", 2.0, true, "one", false),
+            base + Duration::from_secs(2)
+        ));
+        // Shuffle toggle writes immediately
+        assert!(persister.on_player_state_at(
+            &db,
+            &state_payload("t2", 3.0, true, "one", true),
+            base + Duration::from_secs(3)
+        ));
+        // Pause writes immediately
+        assert!(persister.on_player_state_at(
+            &db,
+            &state_payload("t2", 4.0, false, "one", true),
+            base + Duration::from_secs(4)
+        ));
+        assert_eq!(persister.write_count(), 5);
+
+        // Repeated identical paused ticks across 60s must produce ZERO writes
+        for sec in 5..65u64 {
+            assert!(!persister.on_player_state_at(
+                &db,
+                &state_payload("t2", 4.0, false, "one", true),
+                base + Duration::from_secs(sec)
+            ));
+        }
+        assert_eq!(persister.write_count(), 5);
+        assert!(!persister.is_dirty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

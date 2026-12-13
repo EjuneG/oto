@@ -24,7 +24,7 @@ export default defineConfig({
     },
   },
   build: {
-    cssMinify: false,
+    cssMinify: true,
     rollupOptions: {
       input: {
         main: path.resolve(__dirname, 'index.html'),

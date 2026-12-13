@@ -525,7 +525,16 @@ async fn serve_audio_stream(
                 storage_tier: None,
                 file_size: None,
             };
-            let _ = ytdlp::resolve_track_audio(&ctx.db, track_input, None, None, false).await;
+            let _ = ytdlp::resolve_track_audio_arc_scoped(
+                Arc::clone(&ctx.db),
+                track_input,
+                None,
+                None,
+                false,
+                true, // Web Host / iOS Safari always serves archived standard +faststart M4A
+                ytdlp::ForegroundScope::Web,
+            )
+            .await;
             resolved = ctx.db.get_cached_audio_path(num_id);
         }
     }
@@ -732,12 +741,14 @@ async fn dispatch_web_invoke(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let mut res = ytdlp::resolve_track_audio(
-                &ctx.db,
+            let mut res = ytdlp::resolve_track_audio_arc_scoped(
+                Arc::clone(&ctx.db),
                 track,
                 proxy_uri,
                 yt_dlp_exe,
                 preload,
+                true, // Web Host / iOS Safari always waits for archived standard +faststart M4A
+                ytdlp::ForegroundScope::Web,
             )
             .await?;
             if let Some(obj) = res.as_object_mut() {
@@ -893,7 +904,7 @@ mod tests {
         let temp_root =
             std::env::temp_dir().join(format!("oto-web-test-{}", crate::db::now_ms()));
         std::fs::create_dir_all(&temp_root).unwrap();
-        let db = Arc::new(Database::init().expect("init test db"));
+        let db = Arc::new(Database::init_at(temp_root.join("db")).expect("init test db"));
         let prev_enabled = db.get_kv("web_host_enabled");
         let prev_port = db.get_kv("web_host_port");
 

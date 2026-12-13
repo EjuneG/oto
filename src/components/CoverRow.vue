@@ -114,7 +114,7 @@ export default {
     },
     getImageUrl(item) {
       let img = item.img1v1Url || item.picUrl || item.coverImgUrl;
-      return resizeImage(img, 512);
+      return resizeImage(img, 256);
     },
   },
 };

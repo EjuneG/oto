@@ -63,4 +63,9 @@ npx tauri dev
 
 # Build standalone Linux release binary
 cd src-tauri && cargo build --release
+
+# Build, atomically update ~/.local/bin/oto, and restart oto-web.service
+npm run install:local
 ```
+
+> **Local Deployment Rule**: After completing and verifying any feature or optimization in Oto, always run `npm run install:local` before wrapping up so `~/.local/bin/oto` (desktop launcher + CLI) and `oto-web.service` stay updated with the latest release binary.

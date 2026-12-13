@@ -1,22 +1,486 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LIKED_PLAYLIST_ID: i64 = 1;
 pub const DEFAULT_CACHE_LIMIT_MB: u64 = 2048;
 pub const BLANK_COVER_URL: &str = "/img/cover-blank.svg";
+const READ_POOL_SIZE: usize = 4;
+
+struct ReadConnPool {
+    conns: Mutex<Vec<Connection>>,
+    avail: Condvar,
+}
+
+impl ReadConnPool {
+    fn open(db_path: &Path, size: usize) -> Result<Self, String> {
+        let mut conns = Vec::with_capacity(size);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        for _ in 0..size {
+            let conn = Connection::open_with_flags(db_path, flags).map_err(|e| e.to_string())?;
+            configure_connection(&conn, true)?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            conns: Mutex::new(conns),
+            avail: Condvar::new(),
+        })
+    }
+
+    fn get(&self) -> Option<ReadConnGuard<'_>> {
+        let mut guard = self.conns.lock().ok()?;
+        while guard.is_empty() {
+            guard = self.avail.wait(guard).ok()?;
+        }
+        let conn = guard.pop()?;
+        Some(ReadConnGuard {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+}
+
+struct ReadConnGuard<'a> {
+    pool: &'a ReadConnPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("ReadConnGuard holds connection")
+    }
+}
+
+impl DerefMut for ReadConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("ReadConnGuard holds connection")
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut guard) = self.pool.conns.lock() {
+                guard.push(conn);
+                self.pool.avail.notify_one();
+            }
+        }
+    }
+}
+
+fn configure_connection(conn: &Connection, read_only: bool) -> Result<(), String> {
+    conn.set_prepared_statement_cache_capacity(64);
+    let pragmas = if read_only {
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 67108864;"
+    } else {
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 67108864;"
+    };
+    conn.execute_batch(pragmas).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct FastArtist {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FastAlbum {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "picUrl", default)]
+    pic_url: Option<String>,
+}
+
+fn needs_synthesized_id(id: &Option<Value>) -> bool {
+    match id {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) == 0,
+        Some(Value::String(s)) => s.is_empty() || s == "0",
+        _ => false,
+    }
+}
+
+/// Extract clean searchable text columns (`search_artists`, `search_album`, `album_pic`) from raw JSON.
+fn extract_search_columns_from_json(artists_str: &str, album_str: &str) -> (String, String, String) {
+    let mut artist_names = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<Vec<FastArtist>>(artists_str) {
+        for a in arr {
+            if let Some(n) = a.name {
+                let clean = n.trim();
+                if !clean.is_empty() {
+                    artist_names.push(clean.to_string());
+                }
+            }
+        }
+    }
+    let search_artists = artist_names.join("\n");
+
+    let (search_album, album_pic) = if let Ok(al) = serde_json::from_str::<FastAlbum>(album_str) {
+        let name = al.name.unwrap_or_default().trim().to_string();
+        let pic = al
+            .pic_url
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p != BLANK_COVER_URL && !p.contains("126.net"))
+            .unwrap_or_default();
+        (name, pic)
+    } else {
+        (String::new(), String::new())
+    };
+
+    (search_artists, search_album, album_pic)
+}
+
+/// Format a standard 13-column `tracks` query row into the Vue Track JSON object without redundant locks.
+/// Expected columns:
+/// 0: num_id, 1: raw_id, 2: name, 3: artists_json, 4: album_json, 5: duration_ms,
+/// 6: source_type, 7: source_url, 8: storage_tier, 9: audio_path, 10: track_no, 11: disc_no, 12: play_count
+fn row_to_track_json(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let id: i64 = r.get(0)?;
+    let raw_id: String = r.get(1)?;
+    let name: String = r.get(2)?;
+    let artists_str: String = r.get(3)?;
+    let album_str: String = r.get(4)?;
+    let dt: i64 = r.get(5)?;
+    let source_type: String = r.get(6)?;
+    let source_url: Option<String> = r.get(7)?;
+    let storage_tier: String = r.get(8)?;
+    let audio_path: Option<String> = r.get(9)?;
+    let track_no: i64 = r.get(10)?;
+    let disc_no: String = r.get(11)?;
+    let play_count: i64 = r.get(12)?;
+
+    Ok(build_track_json(
+        id,
+        raw_id,
+        name,
+        &artists_str,
+        &album_str,
+        dt,
+        source_type,
+        source_url,
+        storage_tier,
+        audio_path,
+        track_no,
+        disc_no,
+        play_count,
+    ))
+}
+
+/// Build `ar` and `al` JSON values from raw stored JSON strings, normalizing missing IDs and legacy covers.
+fn parse_artists_and_album_json(artists_str: &str, album_str: &str) -> (Value, Value) {
+    let mut first_artist = String::from("Unknown");
+    let ar: Value = match serde_json::from_str::<Vec<FastArtist>>(artists_str) {
+        Ok(parsed) => {
+            let mut arr = Vec::with_capacity(parsed.len());
+            for (idx, item) in parsed.into_iter().enumerate() {
+                let a_name = item.name.unwrap_or_else(|| "Unknown".to_string());
+                if idx == 0 {
+                    first_artist = a_name.clone();
+                }
+                let id_val = if needs_synthesized_id(&item.id) {
+                    Value::String(format!("local:artist:{}", a_name))
+                } else {
+                    item.id.unwrap()
+                };
+                let mut m = Map::new();
+                m.insert("id".into(), id_val);
+                m.insert("name".into(), Value::String(a_name));
+                arr.push(Value::Object(m));
+            }
+            Value::Array(arr)
+        }
+        Err(_) => json!([{ "id": "local:artist:Unknown", "name": "Unknown" }]),
+    };
+
+    let al: Value = match serde_json::from_str::<FastAlbum>(album_str) {
+        Ok(parsed) => {
+            let al_name = parsed.name.unwrap_or_else(|| "Single".to_string());
+            let id_val = if needs_synthesized_id(&parsed.id) {
+                Value::String(format!("local:album:{}::{}", al_name, first_artist))
+            } else {
+                parsed.id.unwrap()
+            };
+            let pic_val = match parsed.pic_url {
+                Some(ref p) if !p.is_empty() && !p.contains("126.net") => parsed.pic_url.unwrap(),
+                _ => BLANK_COVER_URL.to_string(),
+            };
+            let mut m = Map::new();
+            m.insert("id".into(), id_val);
+            m.insert("name".into(), Value::String(al_name));
+            m.insert("picUrl".into(), Value::String(pic_val));
+            Value::Object(m)
+        }
+        Err(_) => json!({
+            "id": format!("local:album:Single::{}", first_artist),
+            "name": "Single",
+            "picUrl": BLANK_COVER_URL
+        }),
+    };
+
+    (ar, al)
+}
+
+#[inline]
+fn build_privilege_json(id: i64) -> Value {
+    let priv_map = Map::from_iter([
+        ("cs".to_string(), Value::Bool(true)),
+        ("fee".to_string(), Value::from(0)),
+        ("id".to_string(), Value::from(id)),
+        ("maxbr".to_string(), Value::from(320000)),
+        ("pl".to_string(), Value::from(320000)),
+        ("st".to_string(), Value::from(0)),
+    ]);
+    Value::Object(priv_map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_track_json(
+    id: i64,
+    raw_id: String,
+    name: String,
+    ar: Value,
+    al: Value,
+    dt: i64,
+    source_type: String,
+    source_url: Option<String>,
+    storage_tier: String,
+    audio_path: Option<String>,
+    track_no: i64,
+    disc_no: String,
+    play_count: i64,
+) -> Value {
+    let map = Map::from_iter([
+        ("al".to_string(), al.clone()),
+        ("album".to_string(), al),
+        ("ar".to_string(), ar.clone()),
+        ("artists".to_string(), ar),
+        (
+            "audioPath".to_string(),
+            audio_path.map(Value::String).unwrap_or(Value::Null),
+        ),
+        ("cd".to_string(), Value::String(disc_no.clone())),
+        ("discNo".to_string(), Value::String(disc_no)),
+        ("dt".to_string(), Value::from(if dt > 0 { dt } else { 210_000 })),
+        ("id".to_string(), Value::from(id)),
+        ("name".to_string(), Value::String(name)),
+        ("no".to_string(), Value::from(track_no)),
+        ("playCount".to_string(), Value::from(play_count)),
+        ("playable".to_string(), Value::Bool(true)),
+        ("privilege".to_string(), build_privilege_json(id)),
+        ("rawId".to_string(), Value::String(raw_id)),
+        ("reason".to_string(), Value::String(String::new())),
+        ("sourceType".to_string(), Value::String(source_type)),
+        (
+            "sourceUrl".to_string(),
+            source_url.map(Value::String).unwrap_or(Value::Null),
+        ),
+        ("storageTier".to_string(), Value::String(storage_tier)),
+        ("trackNo".to_string(), Value::from(track_no)),
+    ]);
+    Value::Object(map)
+}
+
+/// Per-query cache avoiding repeated `serde_json::from_str` when many tracks share identical
+/// `artists_json` or `album_json` strings (e.g. album tracks / playlists).
+struct TrackJsonCache {
+    ar_cache: HashMap<String, (Value, String)>,
+    al_cache: HashMap<String, Value>,
+}
+
+impl TrackJsonCache {
+    fn new() -> Self {
+        Self {
+            ar_cache: HashMap::with_capacity(64),
+            al_cache: HashMap::with_capacity(64),
+        }
+    }
+
+    fn parse_ar_al(&mut self, artists_str: &str, album_str: &str) -> (Value, Value) {
+        if !self.ar_cache.contains_key(artists_str) {
+            let mut first = String::from("Unknown");
+            let parsed_ar: Value = match serde_json::from_str::<Vec<FastArtist>>(artists_str) {
+                Ok(parsed) => {
+                    let mut arr = Vec::with_capacity(parsed.len());
+                    for (idx, item) in parsed.into_iter().enumerate() {
+                        let a_name = item.name.unwrap_or_else(|| "Unknown".to_string());
+                        if idx == 0 {
+                            first = a_name.clone();
+                        }
+                        let id_val = if needs_synthesized_id(&item.id) {
+                            Value::String(format!("local:artist:{}", a_name))
+                        } else {
+                            item.id.unwrap()
+                        };
+                        let m = Map::from_iter([
+                            ("id".to_string(), id_val),
+                            ("name".to_string(), Value::String(a_name)),
+                        ]);
+                        arr.push(Value::Object(m));
+                    }
+                    Value::Array(arr)
+                }
+                Err(_) => json!([{ "id": "local:artist:Unknown", "name": "Unknown" }]),
+            };
+            self.ar_cache
+                .insert(artists_str.to_string(), (parsed_ar, first));
+        }
+
+        let (ar, first_artist_ref) = match self.ar_cache.get(artists_str) {
+            Some((v, f)) => (v.clone(), f.as_str()),
+            None => unreachable!(),
+        };
+
+        let al = if let Some(cached_al) = self.al_cache.get(album_str) {
+            cached_al.clone()
+        } else {
+            let (parsed_al, cacheable) = match serde_json::from_str::<FastAlbum>(album_str) {
+                Ok(parsed) => {
+                    let al_name = parsed.name.unwrap_or_else(|| "Single".to_string());
+                    let synth = needs_synthesized_id(&parsed.id);
+                    let id_val = if synth {
+                        Value::String(format!("local:album:{}::{}", al_name, first_artist_ref))
+                    } else {
+                        parsed.id.unwrap()
+                    };
+                    let pic_val = match parsed.pic_url {
+                        Some(ref p) if !p.is_empty() && !p.contains("126.net") => {
+                            parsed.pic_url.unwrap()
+                        }
+                        _ => BLANK_COVER_URL.to_string(),
+                    };
+                    let m = Map::from_iter([
+                        ("id".to_string(), id_val),
+                        ("name".to_string(), Value::String(al_name)),
+                        ("picUrl".to_string(), Value::String(pic_val)),
+                    ]);
+                    (Value::Object(m), !synth)
+                }
+                Err(_) => (
+                    json!({
+                        "id": format!("local:album:Single::{}", first_artist_ref),
+                        "name": "Single",
+                        "picUrl": BLANK_COVER_URL
+                    }),
+                    false,
+                ),
+            };
+            if cacheable {
+                self.al_cache.insert(album_str.to_string(), parsed_al.clone());
+            }
+            parsed_al
+        };
+
+        (ar, al)
+    }
+
+    fn row_to_track_json(&mut self, r: &Row<'_>) -> rusqlite::Result<Value> {
+        let id: i64 = r.get(0)?;
+        let raw_id: String = r.get(1)?;
+        let name: String = r.get(2)?;
+        let artists_str: String = r.get(3)?;
+        let album_str: String = r.get(4)?;
+        let dt: i64 = r.get(5)?;
+        let source_type: String = r.get(6)?;
+        let source_url: Option<String> = r.get(7)?;
+        let storage_tier: String = r.get(8)?;
+        let audio_path: Option<String> = r.get(9)?;
+        let track_no: i64 = r.get(10)?;
+        let disc_no: String = r.get(11)?;
+        let play_count: i64 = r.get(12)?;
+
+        let (ar, al) = self.parse_ar_al(&artists_str, &album_str);
+        Ok(assemble_track_json(
+            id,
+            raw_id,
+            name,
+            ar,
+            al,
+            dt,
+            source_type,
+            source_url,
+            storage_tier,
+            audio_path,
+            track_no,
+            disc_no,
+            play_count,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_track_json(
+    id: i64,
+    raw_id: String,
+    name: String,
+    artists_str: &str,
+    album_str: &str,
+    dt: i64,
+    source_type: String,
+    source_url: Option<String>,
+    storage_tier: String,
+    audio_path: Option<String>,
+    track_no: i64,
+    disc_no: String,
+    play_count: i64,
+) -> Value {
+    let (ar, al) = parse_artists_and_album_json(artists_str, album_str);
+    assemble_track_json(
+        id,
+        raw_id,
+        name,
+        ar,
+        al,
+        dt,
+        source_type,
+        source_url,
+        storage_tier,
+        audio_path,
+        track_no,
+        disc_no,
+        play_count,
+    )
+}
 
 pub struct Database {
     pub conn: Mutex<Connection>,
+    read_pool: ReadConnPool,
     pub base_dir: PathBuf,
     pub library_audio_dir: PathBuf,
     pub cache_audio_dir: PathBuf,
     pub covers_dir: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct PlaylistSummary {
+    track_count: i64,
+    total_duration_ms: i64,
+    preview_covers: Vec<String>,
+    preview_artists: Vec<String>,
+    preview_tracks: Vec<Value>,
+    search_index: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +525,35 @@ pub struct TrackInput {
     pub storage_tier: Option<String>,
     #[serde(rename = "fileSize", default)]
     pub file_size: Option<i64>,
+}
+
+/// Persisted fingerprint for fast O(stat) skip during local folder rescans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTrackFingerprint {
+    pub file_mtime_ms: i64,
+    pub file_size: i64,
+    pub scan_aux_sig: i64,
+}
+
+/// Pre-formatted local track record ready for single-transaction bulk upsert (including optional lyrics).
+#[derive(Debug, Clone)]
+pub struct LocalTrackBatchItem {
+    pub num_id: i64,
+    pub raw_id: String,
+    pub name: String,
+    pub artists_json: String,
+    pub album_json: String,
+    pub search_artists: String,
+    pub search_album: String,
+    pub album_pic: String,
+    pub duration_ms: i64,
+    pub audio_path: String,
+    pub file_size: i64,
+    pub file_mtime_ms: i64,
+    pub scan_aux_sig: i64,
+    pub track_no: i64,
+    pub disc_no: String,
+    pub lyrics: Option<String>,
 }
 
 pub fn now_ms() -> i64 {
@@ -171,7 +664,10 @@ impl Database {
     }
 
     pub fn init() -> Result<Self, String> {
-        let base_dir = Self::resolve_base_dir();
+        Self::init_at(Self::resolve_base_dir())
+    }
+
+    pub fn init_at(base_dir: PathBuf) -> Result<Self, String> {
         let library_audio_dir = base_dir.join("audio").join("library");
         let cache_audio_dir = base_dir.join("audio").join("cache");
         let covers_dir = base_dir.join("covers");
@@ -182,12 +678,10 @@ impl Database {
 
         let db_path = base_dir.join("library.db");
         let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+        configure_connection(&conn, false)?;
 
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-
-             CREATE TABLE IF NOT EXISTS tracks (
+            "CREATE TABLE IF NOT EXISTS tracks (
                  num_id INTEGER PRIMARY KEY,
                  raw_id TEXT NOT NULL,
                  name TEXT NOT NULL,
@@ -203,7 +697,12 @@ impl Database {
                  disc_no TEXT NOT NULL DEFAULT '1',
                  play_count INTEGER NOT NULL DEFAULT 0,
                  last_played_at INTEGER NOT NULL DEFAULT 0,
-                 created_at INTEGER NOT NULL DEFAULT 0
+                 created_at INTEGER NOT NULL DEFAULT 0,
+                 search_artists TEXT NOT NULL DEFAULT '',
+                 search_album TEXT NOT NULL DEFAULT '',
+                 album_pic TEXT NOT NULL DEFAULT '',
+                 file_mtime_ms INTEGER NOT NULL DEFAULT 0,
+                 scan_aux_sig INTEGER NOT NULL DEFAULT 0
              );
 
              CREATE TABLE IF NOT EXISTS liked_songs (
@@ -223,6 +722,9 @@ impl Database {
                  cover_url TEXT NOT NULL DEFAULT '',
                  source_url TEXT,
                  owner TEXT NOT NULL DEFAULT 'me',
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 tags TEXT NOT NULL DEFAULT '',
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL,
                  last_played_at INTEGER NOT NULL DEFAULT 0
@@ -234,6 +736,16 @@ impl Database {
                  position INTEGER NOT NULL DEFAULT 0,
                  added_at INTEGER NOT NULL,
                  PRIMARY KEY (playlist_id, num_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS playlist_summary_cache (
+                 playlist_id INTEGER PRIMARY KEY,
+                 track_count INTEGER NOT NULL,
+                 total_duration_ms INTEGER NOT NULL,
+                 preview_covers_json TEXT NOT NULL,
+                 preview_artists_json TEXT NOT NULL,
+                 preview_tracks_json TEXT NOT NULL,
+                 search_index TEXT NOT NULL
              );
 
              CREATE TABLE IF NOT EXISTS lyrics_cache (
@@ -285,6 +797,26 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN search_artists TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN search_album TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN album_pic TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN file_mtime_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN scan_aux_sig INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE playlists ADD COLUMN owner TEXT NOT NULL DEFAULT 'me'",
             [],
         );
@@ -292,6 +824,75 @@ impl Database {
             "ALTER TABLE playlists ADD COLUMN last_played_at INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE playlists ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE playlists ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE playlists ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
+        // Secondary / covering / partial indexes for O(log N) lookups & zero-filesort reads
+        conn.execute_batch(Self::CREATE_TRACKS_SECONDARY_INDEXES_SQL)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tracks_play_history
+                 ON tracks(last_played_at DESC)
+                 WHERE play_count > 0;
+             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pid_pos
+                 ON playlist_tracks(playlist_id, position ASC, added_at ASC, num_id);
+             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pid_added
+                 ON playlist_tracks(playlist_id, added_at DESC, position ASC, num_id);
+             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_num_id
+                 ON playlist_tracks(num_id, playlist_id);
+             CREATE INDEX IF NOT EXISTS idx_liked_songs_added_at
+                 ON liked_songs(added_at DESC, num_id);
+             CREATE INDEX IF NOT EXISTS idx_web_liked_songs_added_at
+                 ON web_liked_songs(added_at DESC, num_id);
+             CREATE INDEX IF NOT EXISTS idx_playlists_owner_order
+                 ON playlists(owner, last_played_at DESC, updated_at DESC, id DESC);",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // One-time backfill of playlists.sort_order preserving existing creation order
+        let sort_backfilled: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_store WHERE key = 'playlist_sort_order_backfilled_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !sort_backfilled {
+            let existing_ids: Vec<i64> = conn
+                .prepare(
+                    "SELECT id FROM playlists WHERE id != 1 ORDER BY created_at ASC, id ASC",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| r.get(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            for (idx, pid) in existing_ids.into_iter().enumerate() {
+                let _ = conn.execute(
+                    "UPDATE playlists SET sort_order = ?1 WHERE id = ?2",
+                    params![(idx as i64) + 1, pid],
+                );
+            }
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('playlist_sort_order_backfilled_v1', '1')",
+                [],
+            );
+        }
 
         // One-time backfill of playlists.last_played_at from contained tracks' play history
         let backfilled: bool = conn
@@ -336,26 +937,149 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
-        // Clean any legacy 126.net covers in existing database rows
-        let _ = conn.execute(
-            "UPDATE playlists SET cover_url = '/img/cover-blank.svg' WHERE cover_url LIKE '%126.net%'",
-            [],
-        );
-        let _ = conn.execute(
-            "UPDATE tracks SET album_json = REPLACE(album_json, 'https://p2.music.126.net/UeTuwE7pvjBpypWLudqukA==/3132508627578625.jpg', '/img/cover-blank.svg') WHERE album_json LIKE '%126.net%'",
-            [],
-        );
+        // One-time legacy cover & path migration (avoid full-table scans on every cold start)
+        let legacy_cleaned: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_store WHERE key = 'legacy_cleanup_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !legacy_cleaned {
+            let _ = conn.execute(
+                "UPDATE playlists SET cover_url = '/img/cover-blank.svg' WHERE cover_url LIKE '%126.net%'",
+                [],
+            );
+            let _ = conn.execute(
+                "UPDATE tracks SET album_json = REPLACE(album_json, 'https://p2.music.126.net/UeTuwE7pvjBpypWLudqukA==/3132508627578625.jpg', '/img/cover-blank.svg') WHERE album_json LIKE '%126.net%'",
+                [],
+            );
+            let _ = conn.execute(
+                "UPDATE tracks
+                 SET audio_path = REPLACE(audio_path, '/cassette/audio/', '/oto/audio/')
+                 WHERE audio_path LIKE '%/cassette/audio/%' AND storage_tier != 'local'",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('legacy_cleanup_v1', '1')",
+                [],
+            );
+        }
 
-        // Migrate any legacy `/cassette/audio/` paths to `/oto/audio/` (never touch 'local' tier)
-        let _ = conn.execute(
-            "UPDATE tracks
-             SET audio_path = REPLACE(audio_path, '/cassette/audio/', '/oto/audio/')
-             WHERE audio_path LIKE '%/cassette/audio/%' AND storage_tier != 'local'",
-            [],
-        );
+        // Backfill search_artists / search_album / album_pic for existing rows before attaching triggers
+        Self::backfill_track_search_columns(&conn);
+
+        // FTS5 trigram full-text search index for local tracks
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+                 name,
+                 artists,
+                 album,
+                 tokenize='trigram'
+             );",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let fts_populated: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_store WHERE key = 'tracks_fts_v1_populated'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !fts_populated {
+            let _ = conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM tracks_fts;
+                 INSERT INTO tracks_fts(rowid, name, artists, album)
+                 SELECT num_id, name, search_artists, search_album
+                 FROM tracks
+                 WHERE storage_tier = 'local';
+                 INSERT OR REPLACE INTO kv_store (key, value) VALUES ('tracks_fts_v1_populated', '1');
+                 COMMIT;",
+            );
+        }
+
+        // Triggers keeping FTS5 and materialized playlist_summary_cache strictly coherent across all writers
+        let fts_au_upgraded: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_store WHERE key = 'tracks_fts_au_guard_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !fts_au_upgraded {
+            let _ = conn.execute("DROP TRIGGER IF EXISTS trg_tracks_fts_au", []);
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('tracks_fts_au_guard_v1', '1')",
+                [],
+            );
+        }
+
+        conn.execute_batch(Self::CREATE_TRACKS_FTS_AI_AU_SQL)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_ad
+             AFTER DELETE ON tracks
+             WHEN OLD.storage_tier = 'local'
+             BEGIN
+                 DELETE FROM tracks_fts WHERE rowid = OLD.num_id;
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_psc_pt_ai
+             AFTER INSERT ON playlist_tracks
+             BEGIN
+                 DELETE FROM playlist_summary_cache WHERE playlist_id = NEW.playlist_id;
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_psc_pt_au
+             AFTER UPDATE ON playlist_tracks
+             BEGIN
+                 DELETE FROM playlist_summary_cache WHERE playlist_id IN (OLD.playlist_id, NEW.playlist_id);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_psc_pt_ad
+             AFTER DELETE ON playlist_tracks
+             BEGIN
+                 DELETE FROM playlist_summary_cache WHERE playlist_id = OLD.playlist_id;
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_psc_tracks_au
+             AFTER UPDATE OF name, artists_json, album_json, search_artists, album_pic, duration_ms ON tracks
+             BEGIN
+                 DELETE FROM playlist_summary_cache
+                 WHERE playlist_id IN (SELECT playlist_id FROM playlist_tracks WHERE num_id = NEW.num_id);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_psc_tracks_ad
+             AFTER DELETE ON tracks
+             BEGIN
+                 DELETE FROM playlist_summary_cache
+                 WHERE playlist_id IN (SELECT playlist_id FROM playlist_tracks WHERE num_id = OLD.num_id);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_psc_playlists_ad
+             AFTER DELETE ON playlists
+             BEGIN
+                 DELETE FROM playlist_summary_cache WHERE playlist_id = OLD.id;
+             END;",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let read_pool = ReadConnPool::open(&db_path, READ_POOL_SIZE)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool,
             base_dir,
             library_audio_dir,
             cache_audio_dir,
@@ -363,37 +1087,66 @@ impl Database {
         })
     }
 
+    fn backfill_track_search_columns(conn: &Connection) {
+        let missing: Vec<(i64, String, String)> = conn
+            .prepare(
+                "SELECT num_id, artists_json, album_json
+                 FROM tracks
+                 WHERE search_artists = '' AND search_album = ''
+                   AND (artists_json != '[]' OR album_json != '{}')",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        if missing.is_empty() {
+            return;
+        }
+        let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+        if let Ok(mut upd) = conn.prepare(
+            "UPDATE tracks SET search_artists = ?1, search_album = ?2, album_pic = ?3 WHERE num_id = ?4",
+        ) {
+            for (num_id, artists_str, album_str) in missing {
+                let (sa, sal, pic) = extract_search_columns_from_json(&artists_str, &album_str);
+                let _ = upd.execute(params![sa, sal, pic, num_id]);
+            }
+        }
+        let _ = conn.execute_batch("COMMIT;");
+    }
+
     pub fn get_kv(&self, key: &str) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT value FROM kv_store WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let conn = self.read_pool.get()?;
+        let val = conn
+            .prepare_cached("SELECT value FROM kv_store WHERE key = ?1")
+            .ok()?
+            .query_row(params![key], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        val
     }
 
     pub fn set_kv(&self, key: &str, value: &str) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO kv_store (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            );
+            ) {
+                let _ = stmt.execute(params![key, value]);
+            }
         }
     }
 
     pub fn get_catalog_cache(&self, key: &str, max_age_ms: i64) -> Option<Value> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read_pool.get()?;
         let now = now_ms();
         let (json_str, updated_at): (String, i64) = conn
-            .query_row(
-                "SELECT payload_json, updated_at FROM catalog_cache WHERE cache_key = ?1",
-                params![key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT payload_json, updated_at FROM catalog_cache WHERE cache_key = ?1")
+            .ok()?
+            .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .ok()
             .flatten()?;
@@ -408,15 +1161,29 @@ impl Database {
         if let Ok(conn) = self.conn.lock() {
             let now = now_ms();
             let json_str = serde_json::to_string(payload).unwrap_or_default();
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT OR REPLACE INTO catalog_cache (cache_key, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                params![key, json_str, now],
-            );
+            ) {
+                let _ = stmt.execute(params![key, json_str, now]);
+            }
         }
     }
 
-    /// Upsert a track metadata record preserving string artist/album IDs and local storage tier.
-    pub fn upsert_track(&self, input: &TrackInput) -> Result<i64, String> {
+    fn prepare_track_upsert_params(
+        input: &TrackInput,
+    ) -> (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        i64,
+    ) {
         let num_id = to_num_id(&input.id);
 
         let primary_artist = input
@@ -426,7 +1193,9 @@ impl Database {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Unknown Artist".to_string());
 
+        let mut search_artist_parts: Vec<String> = Vec::with_capacity(input.artists.len().max(1));
         let artists_val: Vec<Value> = if input.artists.is_empty() {
+            search_artist_parts.push(primary_artist.clone());
             vec![json!({
                 "id": format!("local:artist:{}", primary_artist),
                 "name": primary_artist
@@ -441,6 +1210,7 @@ impl Database {
                     } else {
                         a.name.trim()
                     };
+                    search_artist_parts.push(name.to_string());
                     let id_val = if !a.id.is_null()
                         && (a.id.is_string()
                             || (a.id.is_number() && a.id.as_i64().unwrap_or(0) > 0))
@@ -453,8 +1223,9 @@ impl Database {
                 })
                 .collect()
         };
+        let search_artists = search_artist_parts.join("\n");
 
-        let album_val = match &input.album {
+        let (album_val, search_album, album_pic) = match &input.album {
             Some(al) => {
                 let name = if al.name.trim().is_empty() {
                     "Single"
@@ -474,13 +1245,26 @@ impl Database {
                 } else {
                     al.pic_url.clone()
                 };
-                json!({ "id": id_val, "name": name, "picUrl": pic })
+                let stored_pic = if pic == BLANK_COVER_URL {
+                    String::new()
+                } else {
+                    pic.trim().to_string()
+                };
+                (
+                    json!({ "id": id_val, "name": name, "picUrl": pic }),
+                    name.to_string(),
+                    stored_pic,
+                )
             }
-            None => json!({
-                "id": format!("local:album:Single::{}", primary_artist),
-                "name": "Single",
-                "picUrl": BLANK_COVER_URL
-            }),
+            None => (
+                json!({
+                    "id": format!("local:album:Single::{}", primary_artist),
+                    "name": "Single",
+                    "picUrl": BLANK_COVER_URL
+                }),
+                "Single".to_string(),
+                String::new(),
+            ),
         };
 
         let artists_json = serde_json::to_string(&artists_val).unwrap_or_else(|_| "[]".into());
@@ -500,15 +1284,27 @@ impl Database {
             .clone()
             .unwrap_or_else(|| "none".to_string());
         let file_size = input.file_size.unwrap_or(0);
-        let now = now_ms();
 
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO tracks (
+        (
+            num_id,
+            artists_json,
+            album_json,
+            search_artists,
+            search_album,
+            album_pic,
+            source_type,
+            track_no,
+            disc_no,
+            storage_tier,
+            file_size,
+        )
+    }
+
+    const UPSERT_TRACK_SQL: &'static str = "INSERT INTO tracks (
                 num_id, raw_id, name, artists_json, album_json, duration_ms,
                 source_type, source_url, audio_path, storage_tier, file_size,
-                track_no, disc_no, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                track_no, disc_no, created_at, search_artists, search_album, album_pic
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(num_id) DO UPDATE SET
                 name = CASE WHEN excluded.name != '' AND excluded.name != 'Untitled' THEN excluded.name ELSE tracks.name END,
                 artists_json = CASE WHEN excluded.artists_json != '[]' THEN excluded.artists_json ELSE tracks.artists_json END,
@@ -523,56 +1319,420 @@ impl Database {
                 END,
                 file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE tracks.file_size END,
                 track_no = CASE WHEN excluded.track_no > 0 THEN excluded.track_no ELSE tracks.track_no END,
-                disc_no = CASE WHEN excluded.disc_no != '' THEN excluded.disc_no ELSE tracks.disc_no END",
-            params![
-                num_id,
-                input.id,
-                input.name,
-                artists_json,
-                album_json,
-                input.dt,
-                source_type,
-                input.source_url,
-                input.audio_path,
-                storage_tier,
-                file_size,
-                track_no,
-                disc_no,
-                now
-            ],
-        )
+                disc_no = CASE WHEN excluded.disc_no != '' THEN excluded.disc_no ELSE tracks.disc_no END,
+                search_artists = CASE WHEN excluded.artists_json != '[]' THEN excluded.search_artists ELSE tracks.search_artists END,
+                search_album = CASE WHEN excluded.album_json != '{}' THEN excluded.search_album ELSE tracks.search_album END,
+                album_pic = CASE WHEN excluded.album_json != '{}' THEN excluded.album_pic ELSE tracks.album_pic END";
+
+    /// Upsert a track metadata record preserving string artist/album IDs and local storage tier.
+    pub fn upsert_track(&self, input: &TrackInput) -> Result<i64, String> {
+        let (
+            num_id,
+            artists_json,
+            album_json,
+            search_artists,
+            search_album,
+            album_pic,
+            source_type,
+            track_no,
+            disc_no,
+            storage_tier,
+            file_size,
+        ) = Self::prepare_track_upsert_params(input);
+        let now = now_ms();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(Self::UPSERT_TRACK_SQL)
+            .map_err(|e| e.to_string())?;
+        stmt.execute(params![
+            num_id,
+            input.id,
+            input.name,
+            artists_json,
+            album_json,
+            input.dt,
+            source_type,
+            input.source_url,
+            input.audio_path,
+            storage_tier,
+            file_size,
+            track_no,
+            disc_no,
+            now,
+            search_artists,
+            search_album,
+            album_pic
+        ])
         .map_err(|e| e.to_string())?;
 
         Ok(num_id)
     }
 
+    /// Batch-upsert many tracks inside a single SQLite transaction with a cached prepared statement.
+    pub fn upsert_tracks_batch(&self, inputs: &[TrackInput]) -> Result<Vec<i64>, String> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_ms();
+        let mut prepared = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            prepared.push((input, Self::prepare_track_upsert_params(input)));
+        }
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut ids = Vec::with_capacity(inputs.len());
+        {
+            let mut stmt = tx
+                .prepare_cached(Self::UPSERT_TRACK_SQL)
+                .map_err(|e| e.to_string())?;
+            for (
+                input,
+                (
+                    num_id,
+                    artists_json,
+                    album_json,
+                    search_artists,
+                    search_album,
+                    album_pic,
+                    source_type,
+                    track_no,
+                    disc_no,
+                    storage_tier,
+                    file_size,
+                ),
+            ) in prepared
+            {
+                stmt.execute(params![
+                    num_id,
+                    input.id,
+                    input.name,
+                    artists_json,
+                    album_json,
+                    input.dt,
+                    source_type,
+                    input.source_url,
+                    input.audio_path,
+                    storage_tier,
+                    file_size,
+                    track_no,
+                    disc_no,
+                    now,
+                    search_artists,
+                    search_album,
+                    album_pic
+                ])
+                .map_err(|e| e.to_string())?;
+                ids.push(num_id);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+
+    const CREATE_TRACKS_SECONDARY_INDEXES_SQL: &'static str = "
+             CREATE INDEX IF NOT EXISTS idx_tracks_tier_album_order
+                 ON tracks(storage_tier, album_json, disc_no, track_no, name);
+             CREATE INDEX IF NOT EXISTS idx_tracks_tier_album_nocase
+                 ON tracks(storage_tier, search_album COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS idx_tracks_tier_size
+                 ON tracks(storage_tier, file_size);
+             CREATE INDEX IF NOT EXISTS idx_tracks_local_audio_path
+                 ON tracks(audio_path)
+                 WHERE storage_tier = 'local';
+             CREATE INDEX IF NOT EXISTS idx_tracks_local_scan_fp
+                 ON tracks(audio_path, file_mtime_ms, file_size, scan_aux_sig)
+                 WHERE storage_tier = 'local';";
+
+    const CREATE_TRACKS_FTS_AI_AU_SQL: &'static str = "
+             CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_ai
+             AFTER INSERT ON tracks
+             WHEN NEW.storage_tier = 'local'
+             BEGIN
+                 INSERT INTO tracks_fts(rowid, name, artists, album)
+                 VALUES (NEW.num_id, NEW.name, NEW.search_artists, NEW.search_album);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_au
+             AFTER UPDATE OF name, search_artists, search_album, storage_tier ON tracks
+             WHEN (OLD.storage_tier = 'local' OR NEW.storage_tier = 'local')
+              AND (OLD.name IS NOT NEW.name
+                   OR OLD.search_artists IS NOT NEW.search_artists
+                   OR OLD.search_album IS NOT NEW.search_album
+                   OR OLD.storage_tier IS NOT NEW.storage_tier)
+             BEGIN
+                 DELETE FROM tracks_fts WHERE rowid = OLD.num_id;
+                 INSERT INTO tracks_fts(rowid, name, artists, album)
+                 SELECT NEW.num_id, NEW.name, NEW.search_artists, NEW.search_album
+                 WHERE NEW.storage_tier = 'local';
+             END;";
+
+    const INSERT_LOCAL_TRACK_FAST_SQL: &'static str = "INSERT INTO tracks (
+                num_id, raw_id, name, artists_json, album_json, duration_ms,
+                source_type, source_url, audio_path, storage_tier, file_size,
+                track_no, disc_no, created_at, search_artists, search_album, album_pic,
+                file_mtime_ms, scan_aux_sig
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', NULL, ?7, 'local', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)";
+
+    const UPSERT_LOCAL_TRACK_SQL: &'static str = "INSERT INTO tracks (
+                num_id, raw_id, name, artists_json, album_json, duration_ms,
+                source_type, source_url, audio_path, storage_tier, file_size,
+                track_no, disc_no, created_at, search_artists, search_album, album_pic,
+                file_mtime_ms, scan_aux_sig
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', NULL, ?7, 'local', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(num_id) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' AND excluded.name != 'Untitled' THEN excluded.name ELSE tracks.name END,
+                artists_json = CASE WHEN excluded.artists_json != '[]' THEN excluded.artists_json ELSE tracks.artists_json END,
+                album_json = CASE WHEN excluded.album_json != '{}' THEN excluded.album_json ELSE tracks.album_json END,
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+                audio_path = COALESCE(excluded.audio_path, tracks.audio_path),
+                storage_tier = 'local',
+                file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE tracks.file_size END,
+                track_no = CASE WHEN excluded.track_no > 0 THEN excluded.track_no ELSE tracks.track_no END,
+                disc_no = CASE WHEN excluded.disc_no != '' THEN excluded.disc_no ELSE tracks.disc_no END,
+                search_artists = CASE WHEN excluded.artists_json != '[]' THEN excluded.search_artists ELSE tracks.search_artists END,
+                search_album = CASE WHEN excluded.album_json != '{}' THEN excluded.search_album ELSE tracks.search_album END,
+                album_pic = CASE WHEN excluded.album_json != '{}' THEN excluded.album_pic ELSE tracks.album_pic END,
+                file_mtime_ms = excluded.file_mtime_ms,
+                scan_aux_sig = excluded.scan_aux_sig";
+
+    /// Bulk-load persisted `(file_mtime_ms, file_size, scan_aux_sig)` fingerprints for all local tracks
+    /// under `folder_prefix` using the covering partial index `idx_tracks_local_scan_fp`.
+    pub fn load_local_track_fingerprints(
+        &self,
+        folder_prefix: &str,
+    ) -> HashMap<String, LocalTrackFingerprint> {
+        let Some(conn) = self.read_pool.get() else {
+            return HashMap::new();
+        };
+        let (prefix, upper) = Self::folder_prefix_bounds(folder_prefix);
+        let mut stmt = match conn.prepare_cached(
+            "SELECT audio_path, file_mtime_ms, file_size, scan_aux_sig
+             FROM tracks
+             WHERE storage_tier = 'local'
+               AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))",
+        ) {
+            Ok(s) => s,
+            Err(_) => return HashMap::new(),
+        };
+        let mut map = HashMap::with_capacity(256);
+        if let Ok(mut rows) = stmt.query(params![folder_prefix, prefix, upper]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(Some(path)), Ok(mtime), Ok(size), Ok(aux)) = (
+                    r.get::<_, Option<String>>(0),
+                    r.get::<_, i64>(1),
+                    r.get::<_, i64>(2),
+                    r.get::<_, i64>(3),
+                ) {
+                    map.insert(
+                        path,
+                        LocalTrackFingerprint {
+                            file_mtime_ms: mtime,
+                            file_size: size,
+                            scan_aux_sig: aux,
+                        },
+                    );
+                }
+            }
+        }
+        map
+    }
+
+    /// Single-transaction batch upsert for pre-formatted local scan items and their sidecar/embedded lyrics.
+    /// Keeps `storage_tier = 'local'` immutable and updates FTS5/summary triggers atomically.
+    /// - On cold bulk loads (`tracks` empty & `>= 256` items): builds secondary indexes bottom-up and
+    ///   populates FTS5 in a single set-based statement inside the same ACID transaction.
+    /// - On warm bulk loads (`>= 64` items): syncs affected FTS5 rows in a single set-based statement.
+    /// - On small incremental rescans (`< 64` items): uses live triggers directly with zero DDL.
+    pub fn upsert_local_tracks_batch(&self, items: &[LocalTrackBatchItem]) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let bulk_fts = items.len() >= 64;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        let (cold_bulk_indexes, fts_was_empty) = if bulk_fts {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_tracks_fts_ai;
+                 DROP TRIGGER IF EXISTS trg_tracks_fts_au;",
+            )
+            .map_err(|e| e.to_string())?;
+            let tracks_has_any: bool = tx
+                .query_row("SELECT 1 FROM tracks LIMIT 1", [], |_| Ok(true))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            let rebuild_indexes = !tracks_has_any && items.len() >= 256;
+            if rebuild_indexes {
+                tx.execute_batch(
+                    "DROP INDEX IF EXISTS idx_tracks_tier_album_order;
+                     DROP INDEX IF EXISTS idx_tracks_tier_album_nocase;
+                     DROP INDEX IF EXISTS idx_tracks_tier_size;
+                     DROP INDEX IF EXISTS idx_tracks_local_audio_path;
+                     DROP INDEX IF EXISTS idx_tracks_local_scan_fp;",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let fts_has_any: bool = tx
+                .query_row("SELECT 1 FROM tracks_fts LIMIT 1", [], |_| Ok(true))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if fts_has_any {
+                tx.execute_batch(
+                    "CREATE TEMP TABLE IF NOT EXISTS _oto_scan_fts_ids (num_id INTEGER PRIMARY KEY);
+                     DELETE FROM _oto_scan_fts_ids;",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            (rebuild_indexes, !fts_has_any)
+        } else {
+            (false, false)
+        };
+
+        {
+            let use_plain_insert = cold_bulk_indexes
+                && items.windows(2).all(|w| w[0].num_id < w[1].num_id);
+            let mut track_stmt = tx
+                .prepare_cached(if use_plain_insert {
+                    Self::INSERT_LOCAL_TRACK_FAST_SQL
+                } else {
+                    Self::UPSERT_LOCAL_TRACK_SQL
+                })
+                .map_err(|e| e.to_string())?;
+            let mut lrc_stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO lyrics_cache (num_id, lrc, tlyric, updated_at)
+                     VALUES (?1, ?2, '', ?3)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut fts_id_stmt = if bulk_fts && !fts_was_empty {
+                Some(
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO _oto_scan_fts_ids (num_id) VALUES (?1)",
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+
+            for item in items {
+                track_stmt
+                    .execute(params![
+                        item.num_id,
+                        item.raw_id,
+                        item.name,
+                        item.artists_json,
+                        item.album_json,
+                        item.duration_ms,
+                        item.audio_path,
+                        item.file_size,
+                        item.track_no,
+                        item.disc_no,
+                        now,
+                        item.search_artists,
+                        item.search_album,
+                        item.album_pic,
+                        item.file_mtime_ms,
+                        item.scan_aux_sig,
+                    ])
+                    .map_err(|e| e.to_string())?;
+
+                if let Some(ref mut id_stmt) = fts_id_stmt {
+                    id_stmt
+                        .execute(params![item.num_id])
+                        .map_err(|e| e.to_string())?;
+                }
+
+                if let Some(ref lrc) = item.lyrics {
+                    lrc_stmt
+                        .execute(params![item.num_id, lrc, now])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        if cold_bulk_indexes {
+            tx.execute_batch(Self::CREATE_TRACKS_SECONDARY_INDEXES_SQL)
+                .map_err(|e| e.to_string())?;
+        }
+
+        if bulk_fts {
+            if fts_was_empty {
+                tx.execute_batch(
+                    "INSERT INTO tracks_fts(rowid, name, artists, album)
+                     SELECT num_id, name, search_artists, search_album
+                     FROM tracks
+                     WHERE storage_tier = 'local';",
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                tx.execute_batch(
+                    "DELETE FROM tracks_fts WHERE rowid IN (SELECT num_id FROM _oto_scan_fts_ids);
+                     INSERT INTO tracks_fts(rowid, name, artists, album)
+                     SELECT t.num_id, t.name, t.search_artists, t.search_album
+                     FROM _oto_scan_fts_ids s
+                     JOIN tracks t ON t.num_id = s.num_id
+                     WHERE t.storage_tier = 'local';
+                     DELETE FROM _oto_scan_fts_ids;",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.execute_batch(Self::CREATE_TRACKS_FTS_AI_AU_SQL)
+                .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(items.len())
+    }
+
+    /// Batch-save lyrics entries inside a single SQLite transaction.
+    pub fn save_lyrics_batch(&self, entries: &[(i64, &str, &str)]) -> Result<usize, String> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO lyrics_cache (num_id, lrc, tlyric, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| e.to_string())?;
+            for &(num_id, lrc, tlyric) in entries {
+                stmt.execute(params![num_id, lrc, tlyric, now])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(entries.len())
+    }
+
     /// Returns whether a track belongs in the permanent `library` tier (liked OR in any playlist).
     pub fn should_be_in_library_tier(&self, num_id: i64) -> bool {
-        let Ok(conn) = self.conn.lock() else {
+        let Some(conn) = self.read_pool.get() else {
             return false;
         };
         let in_liked: bool = conn
-            .query_row(
-                "SELECT 1 FROM liked_songs WHERE num_id = ?1 LIMIT 1",
-                params![num_id],
-                |_| Ok(true),
-            )
-            .optional()
-            .unwrap_or(None)
+            .prepare_cached("SELECT 1 FROM liked_songs WHERE num_id = ?1 LIMIT 1")
+            .ok()
+            .and_then(|mut s| s.query_row(params![num_id], |_| Ok(true)).optional().ok())
+            .flatten()
             .unwrap_or(false);
         if in_liked {
             return true;
         }
-        let in_playlist: bool = conn
-            .query_row(
-                "SELECT 1 FROM playlist_tracks WHERE num_id = ?1 LIMIT 1",
-                params![num_id],
-                |_| Ok(true),
-            )
-            .optional()
-            .unwrap_or(None)
-            .unwrap_or(false);
-        in_playlist
+        conn.prepare_cached("SELECT 1 FROM playlist_tracks WHERE num_id = ?1 LIMIT 1")
+            .ok()
+            .and_then(|mut s| s.query_row(params![num_id], |_| Ok(true)).optional().ok())
+            .flatten()
+            .unwrap_or(false)
     }
 
     /// Synchronize a track's audio file location with its current membership (`library/` vs `cache/`).
@@ -713,16 +1873,24 @@ impl Database {
         Ok(final_path)
     }
 
+    pub fn set_track_source_url_if_empty(&self, num_id: i64, url: &str) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn.execute(
+            "UPDATE tracks SET source_url = ?2 WHERE num_id = ?1 AND (source_url IS NULL OR source_url = '')",
+            params![num_id, url],
+        );
+    }
+
     pub fn get_track_storage_tier(&self, num_id: i64) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT storage_tier FROM tracks WHERE num_id = ?1",
-            params![num_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let conn = self.read_pool.get()?;
+        let val = conn
+            .prepare_cached("SELECT storage_tier FROM tracks WHERE num_id = ?1")
+            .ok()?
+            .query_row(params![num_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        val
     }
 
     pub fn get_cache_limit_bytes(&self) -> Option<u64> {
@@ -836,14 +2004,16 @@ impl Database {
     /// Check if track already has a valid local audio file on disk (cache, library, vault, or local file).
     pub fn get_cached_audio_path(&self, num_id: i64) -> Option<(PathBuf, i64)> {
         let (path_opt, dur, current_tier): (Option<String>, i64, String) = {
-            let conn = self.conn.lock().ok()?;
-            conn.query_row(
-                "SELECT audio_path, duration_ms, storage_tier FROM tracks WHERE num_id = ?1",
-                params![num_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .ok()??
+            let conn = self.read_pool.get()?;
+            let row = conn
+                .prepare_cached(
+                    "SELECT audio_path, duration_ms, storage_tier FROM tracks WHERE num_id = ?1",
+                )
+                .ok()?
+                .query_row(params![num_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()
+                .ok()??;
+            row
         };
 
         let (resolved_path, new_tier) = self.resolve_audio_file(num_id, path_opt.as_deref())?;
@@ -925,71 +2095,104 @@ impl Database {
             .unwrap_or_default();
 
         let mut current = total_cache_bytes as u64;
+        let mut evicted_ids = Vec::new();
         for (num_id, path_str, size) in candidates {
             if current <= max_bytes {
                 break;
             }
             let _ = fs::remove_file(&path_str);
-            let _ = conn.execute(
-                "UPDATE tracks SET audio_path = NULL, storage_tier = 'none', file_size = 0 WHERE num_id = ?1",
-                params![num_id],
-            );
+            evicted_ids.push(num_id);
             current = current.saturating_sub(size.max(0) as u64);
+        }
+        if !evicted_ids.is_empty() {
+            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+            if let Ok(mut upd) = conn.prepare_cached(
+                "UPDATE tracks SET audio_path = NULL, storage_tier = 'none', file_size = 0 WHERE num_id = ?1",
+            ) {
+                for num_id in evicted_ids {
+                    let _ = upd.execute(params![num_id]);
+                }
+            }
+            let _ = conn.execute_batch("COMMIT;");
         }
     }
 
     pub fn clear_lru_cache(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT num_id, audio_path FROM tracks WHERE storage_tier = 'cache'")
-            .map_err(|e| e.to_string())?;
-        let rows: Vec<(i64, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT num_id, audio_path FROM tracks WHERE storage_tier = 'cache'")
+                .map_err(|e| e.to_string())?;
+            let collected = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            collected
+        };
 
-        for (num_id, path_opt) in rows {
+        for (_, path_opt) in &rows {
             if let Some(p) = path_opt {
                 let _ = fs::remove_file(p);
             }
-            let _ = conn.execute(
-                "UPDATE tracks SET audio_path = NULL, storage_tier = 'none', file_size = 0 WHERE num_id = ?1",
-                params![num_id],
-            );
         }
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE tracks SET audio_path = NULL, storage_tier = 'none', file_size = 0 WHERE storage_tier = 'cache'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn get_cache_stats(&self) -> Value {
-        let Ok(conn) = self.conn.lock() else {
+        let Some(conn) = self.read_pool.get() else {
             return json!({
                 "cacheBytes": 0, "cacheCount": 0,
                 "libraryBytes": 0, "libraryCount": 0,
                 "localBytes": 0, "localCount": 0
             });
         };
-        let (cache_bytes, cache_count): (i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(file_size), 0), COUNT(*) FROM tracks WHERE storage_tier = 'cache'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0));
-        let (lib_bytes, lib_count): (i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(file_size), 0), COUNT(*) FROM tracks WHERE storage_tier = 'library'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0));
-        let (local_bytes, local_count): (i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(file_size), 0), COUNT(*) FROM tracks WHERE storage_tier = 'local'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0));
+        let mut cache_bytes = 0i64;
+        let mut cache_count = 0i64;
+        let mut lib_bytes = 0i64;
+        let mut lib_count = 0i64;
+        let mut local_bytes = 0i64;
+        let mut local_count = 0i64;
+
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT storage_tier, COALESCE(SUM(file_size), 0), COUNT(*)
+             FROM tracks
+             WHERE storage_tier IN ('cache', 'library', 'local')
+             GROUP BY storage_tier",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                for (tier, bytes, count) in rows.filter_map(Result::ok) {
+                    match tier.as_str() {
+                        "cache" => {
+                            cache_bytes = bytes;
+                            cache_count = count;
+                        }
+                        "library" => {
+                            lib_bytes = bytes;
+                            lib_count = count;
+                        }
+                        "local" => {
+                            local_bytes = bytes;
+                            local_count = count;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         json!({
             "cacheBytes": cache_bytes,
@@ -1003,156 +2206,62 @@ impl Database {
 
     /// Format a database track row into the standard Vue Track object.
     pub fn get_track_json(&self, num_id: i64) -> Option<Value> {
-        let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
-                    source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count
-             FROM tracks WHERE num_id = ?1",
-            params![num_id],
-            |r| {
-                let id: i64 = r.get(0)?;
-                let raw_id: String = r.get(1)?;
-                let name: String = r.get(2)?;
-                let artists_str: String = r.get(3)?;
-                let album_str: String = r.get(4)?;
-                let dt: i64 = r.get(5)?;
-                let source_type: String = r.get(6)?;
-                let source_url: Option<String> = r.get(7)?;
-                let storage_tier: String = r.get(8)?;
-                let audio_path: Option<String> = r.get(9)?;
-                let track_no: i64 = r.get(10)?;
-                let disc_no: String = r.get(11)?;
-                let play_count: i64 = r.get(12)?;
-
-                let mut ar: Value = serde_json::from_str(&artists_str)
-                    .unwrap_or_else(|_| json!([{ "id": format!("local:artist:Unknown"), "name": "Unknown" }]));
-
-                // Ensure artist IDs are preserved strings or valid numbers
-                if let Some(arr) = ar.as_array_mut() {
-                    for item in arr.iter_mut() {
-                        let a_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-                        let needs_synthesize = match item.get("id") {
-                            None => true,
-                            Some(Value::Null) => true,
-                            Some(Value::Number(n)) => n.as_i64().unwrap_or(0) == 0,
-                            Some(Value::String(s)) => s.is_empty() || s == "0",
-                            _ => false,
-                        };
-                        if needs_synthesize {
-                            if let Some(obj) = item.as_object_mut() {
-                                obj.insert("id".into(), json!(format!("local:artist:{}", a_name)));
-                            }
-                        }
-                    }
-                }
-
-                let first_artist = ar.as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|a| a.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown");
-
-                let mut al: Value = serde_json::from_str(&album_str).unwrap_or_else(|_| {
-                    json!({
-                        "id": format!("local:album:Single::{}", first_artist),
-                        "name": "Single",
-                        "picUrl": BLANK_COVER_URL
-                    })
-                });
-
-                if let Some(obj) = al.as_object_mut() {
-                    let al_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("Single").to_string();
-                    let needs_album_id = match obj.get("id") {
-                        None => true,
-                        Some(Value::Null) => true,
-                        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) == 0,
-                        Some(Value::String(s)) => s.is_empty() || s == "0",
-                        _ => false,
-                    };
-                    if needs_album_id {
-                        obj.insert("id".into(), json!(format!("local:album:{}::{}", al_name, first_artist)));
-                    }
-                    let pic = obj.get("picUrl").and_then(|v| v.as_str()).unwrap_or("");
-                    if pic.is_empty() || pic.contains("126.net") {
-                        obj.insert("picUrl".into(), json!(BLANK_COVER_URL));
-                    }
-                }
-
-                Ok(json!({
-                    "id": id,
-                    "rawId": raw_id,
-                    "name": name,
-                    "dt": if dt > 0 { dt } else { 210_000 },
-                    "ar": ar,
-                    "artists": ar,
-                    "al": al,
-                    "album": al,
-                    "playable": true,
-                    "reason": "",
-                    "no": track_no,
-                    "cd": disc_no,
-                    "trackNo": track_no,
-                    "discNo": disc_no,
-                    "sourceType": source_type,
-                    "sourceUrl": source_url,
-                    "storageTier": storage_tier,
-                    "audioPath": audio_path,
-                    "playCount": play_count,
-                    "privilege": {
-                        "id": id,
-                        "pl": 320000,
-                        "maxbr": 320000,
-                        "fee": 0,
-                        "st": 0,
-                        "cs": true
-                    }
-                }))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let conn = self.read_pool.get()?;
+        let val = conn
+            .prepare_cached(
+                "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                        source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count
+                 FROM tracks WHERE num_id = ?1",
+            )
+            .ok()?
+            .query_row(params![num_id], row_to_track_json)
+            .optional()
+            .ok()
+            .flatten();
+        val
     }
 
     pub fn like_track(&self, num_id: i64, like: bool) -> Result<(), String> {
         let now = now_ms();
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
             if like {
-                conn.execute(
+                tx.execute(
                     "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
                     params![num_id, now],
                 )
                 .map_err(|e| e.to_string())?;
-                conn.execute(
+                tx.execute(
                     "INSERT OR REPLACE INTO playlist_tracks (playlist_id, num_id, position, added_at)
                      VALUES (?1, ?2, 0, ?3)",
                     params![LIKED_PLAYLIST_ID, num_id, now],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
-                conn.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![num_id])
+                tx.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![num_id])
                     .map_err(|e| e.to_string())?;
-                conn.execute(
+                tx.execute(
                     "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
                     params![LIKED_PLAYLIST_ID, num_id],
                 )
                 .map_err(|e| e.to_string())?;
             }
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
                 params![now, LIKED_PLAYLIST_ID],
             );
+            tx.commit().map_err(|e| e.to_string())?;
         }
         self.sync_track_tier(num_id);
         Ok(())
     }
 
     pub fn get_liked_song_ids(&self) -> Vec<i64> {
-        let Ok(conn) = self.conn.lock() else {
+        let Some(conn) = self.read_pool.get() else {
             return vec![];
         };
-        let mut stmt = match conn.prepare("SELECT num_id FROM liked_songs ORDER BY added_at DESC") {
+        let mut stmt = match conn.prepare_cached("SELECT num_id FROM liked_songs ORDER BY added_at DESC") {
             Ok(s) => s,
             Err(_) => return vec![],
         };
@@ -1179,10 +2288,10 @@ impl Database {
     }
 
     pub fn get_web_liked_song_ids(&self) -> Vec<i64> {
-        let Ok(conn) = self.conn.lock() else {
+        let Some(conn) = self.read_pool.get() else {
             return vec![];
         };
-        let mut stmt = match conn.prepare("SELECT num_id FROM web_liked_songs ORDER BY added_at DESC") {
+        let mut stmt = match conn.prepare_cached("SELECT num_id FROM web_liked_songs ORDER BY added_at DESC") {
             Ok(s) => s,
             Err(_) => return vec![],
         };
@@ -1194,69 +2303,71 @@ impl Database {
 
     pub fn record_play(&self, num_id: i64) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "UPDATE tracks
                  SET play_count = play_count + 1, last_played_at = ?1
                  WHERE num_id = ?2",
-                params![now_ms(), num_id],
-            );
+            ) {
+                let _ = stmt.execute(params![now_ms(), num_id]);
+            }
         }
     }
 
     pub fn record_web_play(&self, num_id: i64) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "UPDATE tracks
                  SET web_play_count = web_play_count + 1, web_last_played_at = ?1
                  WHERE num_id = ?2",
-                params![now_ms(), num_id],
-            );
+            ) {
+                let _ = stmt.execute(params![now_ms(), num_id]);
+            }
         }
     }
 
     pub fn get_play_history(&self, limit: usize) -> Vec<Value> {
-        let ids: Vec<i64> = {
-            let Ok(conn) = self.conn.lock() else {
-                return vec![];
-            };
-            let mut stmt = match conn.prepare(
-                "SELECT num_id FROM tracks
-                 WHERE play_count > 0
-                   AND NOT (
-                       num_id IN (
-                           SELECT pt.num_id FROM playlist_tracks pt
-                           JOIN playlists p ON p.id = pt.playlist_id
-                           WHERE p.owner != 'me'
-                       )
-                       AND num_id NOT IN (
-                           SELECT pt.num_id FROM playlist_tracks pt
-                           JOIN playlists p ON p.id = pt.playlist_id
-                           WHERE p.owner = 'me'
-                       )
-                       AND num_id NOT IN (SELECT num_id FROM liked_songs)
+        let Some(conn) = self.read_pool.get() else {
+            return vec![];
+        };
+        let mut stmt = match conn.prepare_cached(
+            "SELECT t.num_id, t.raw_id, t.name, t.artists_json, t.album_json, t.duration_ms,
+                    t.source_type, t.source_url, t.storage_tier, t.audio_path, t.track_no, t.disc_no, t.play_count
+             FROM tracks t
+             WHERE t.play_count > 0
+               AND NOT (
+                   EXISTS (
+                       SELECT 1 FROM playlist_tracks pt
+                       JOIN playlists p ON p.id = pt.playlist_id
+                       WHERE pt.num_id = t.num_id AND p.owner != 'me'
                    )
-                 ORDER BY last_played_at DESC LIMIT ?1",
-            ) {
-                Ok(s) => s,
-                Err(_) => return vec![],
-            };
-            stmt.query_map(params![limit as i64], |r| r.get(0))
-                .ok()
-                .map(|rows| rows.filter_map(Result::ok).collect())
-                .unwrap_or_default()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM playlist_tracks pt
+                       JOIN playlists p ON p.id = pt.playlist_id
+                       WHERE pt.num_id = t.num_id AND p.owner = 'me'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM liked_songs ls WHERE ls.num_id = t.num_id
+                   )
+               )
+             ORDER BY t.last_played_at DESC
+             LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
         };
 
-        ids.into_iter()
-            .filter_map(|id| {
-                let song = self.get_track_json(id)?;
-                let play_count = song.get("playCount").and_then(|v| v.as_i64()).unwrap_or(1);
-                Some(json!({
-                    "playCount": play_count,
-                    "score": (play_count * 10).min(100),
-                    "song": song
-                }))
-            })
-            .collect()
+        stmt.query_map(params![limit as i64], |r| {
+            let play_count: i64 = r.get(12)?;
+            let song = row_to_track_json(r)?;
+            let mut item = Map::with_capacity(3);
+            item.insert("playCount".into(), Value::from(play_count));
+            item.insert("score".into(), Value::from((play_count * 10).min(100)));
+            item.insert("song".into(), song);
+            Ok(Value::Object(item))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
     }
 
     pub fn create_playlist(&self, name: &str, description: &str, cover_url: &str) -> Result<i64, String> {
@@ -1278,10 +2389,17 @@ impl Database {
             cover_url
         };
         let clean_owner = if owner.trim().is_empty() { "me" } else { owner.trim() };
+        let next_sort_order: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM playlists WHERE id != 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
         conn.execute(
-            "INSERT INTO playlists (name, description, cover_url, owner, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![name, description, final_cover, clean_owner, now],
+            "INSERT INTO playlists (name, description, cover_url, owner, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![name, description, final_cover, clean_owner, next_sort_order, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
@@ -1306,24 +2424,251 @@ impl Database {
     }
 
     pub fn rename_playlist(&self, pid: i64, name: &str) -> Result<(), String> {
+        self.update_playlist_meta(pid, Some(name), None, None, None)
+    }
+
+    pub fn update_playlist_meta(
+        &self,
+        pid: i64,
+        name: Option<&str>,
+        description: Option<&str>,
+        pinned: Option<bool>,
+        tags: Option<&str>,
+    ) -> Result<(), String> {
         if pid == LIKED_PLAYLIST_ID {
-            return Err("Cannot rename Liked Songs playlist".into());
-        }
-        let clean_name = name.trim();
-        if clean_name.is_empty() {
-            return Err("Playlist name cannot be empty".into());
+            return Err("Cannot modify Liked Songs playlist metadata".into());
         }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let updated = conn
-            .execute(
-                "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
-                params![clean_name, now_ms(), pid],
+        let current: Option<(String, String, i64, String, String, i64)> = conn
+            .query_row(
+                "SELECT name, description, COALESCE(pinned, 0), COALESCE(tags, ''),
+                        COALESCE(owner, 'me'), COALESCE(sort_order, 0)
+                 FROM playlists WHERE id = ?1",
+                params![pid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
+            .optional()
             .map_err(|e| e.to_string())?;
-        if updated == 0 {
+
+        let Some((cur_name, cur_desc, cur_pinned, cur_tags, cur_owner, cur_sort_order)) = current else {
             return Err(format!("Playlist {} not found", pid));
-        }
+        };
+
+        let next_name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("Playlist name cannot be empty".into());
+                }
+                trimmed.to_string()
+            }
+            None => cur_name,
+        };
+        let next_desc = match description {
+            Some(raw) => raw.trim().to_string(),
+            None => cur_desc,
+        };
+        let next_pinned: i64 = match pinned {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => cur_pinned,
+        };
+        let next_tags = match tags {
+            Some(raw) => Self::normalize_tags_storage(raw),
+            None => cur_tags,
+        };
+        // When toggling pin state via button/menu, slot the playlist at the top of its target section
+        // (first in pinned section when pinning; first in regular section when unpinning).
+        let next_sort_order: i64 = if next_pinned != cur_pinned {
+            conn.query_row(
+                "SELECT COALESCE(MIN(sort_order), 1) - 1
+                 FROM playlists
+                 WHERE id != 1 AND id != ?1 AND COALESCE(owner, 'me') = ?2 AND COALESCE(pinned, 0) = ?3",
+                params![pid, cur_owner, next_pinned],
+                |r| r.get(0),
+            )
+            .unwrap_or(cur_sort_order)
+        } else {
+            cur_sort_order
+        };
+
+        conn.execute(
+            "UPDATE playlists
+             SET name = ?1, description = ?2, pinned = ?3, tags = ?4, sort_order = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                next_name,
+                next_desc,
+                next_pinned,
+                next_tags,
+                next_sort_order,
+                now_ms(),
+                pid
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn reorder_playlists(&self, entries: &[(i64, Option<bool>)]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut rank: i64 = 1;
+        for &(pid, pinned_opt) in entries {
+            if pid <= LIKED_PLAYLIST_ID {
+                continue;
+            }
+            if let Some(is_pinned) = pinned_opt {
+                tx.execute(
+                    "UPDATE playlists SET sort_order = ?1, pinned = ?2 WHERE id = ?3",
+                    params![rank, if is_pinned { 1i64 } else { 0i64 }, pid],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                tx.execute(
+                    "UPDATE playlists SET sort_order = ?1 WHERE id = ?2",
+                    params![rank, pid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            rank += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn normalize_tags_storage(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if trimmed == "-" {
+            return "-".to_string();
+        }
+        let parsed = Self::parse_tags_list(trimmed);
+        if parsed.is_empty() {
+            "-".to_string()
+        } else {
+            parsed.join(",")
+        }
+    }
+
+    fn parse_tags_list(raw: &str) -> Vec<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "-" {
+            return vec![];
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for part in trimmed.split(|c| c == ',' || c == '，' || c == '、' || c == '/' || c == ';') {
+            let clean = part.trim().trim_start_matches('#').trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let upper = clean.to_uppercase();
+            if upper.len() > 24 {
+                continue;
+            }
+            if seen.insert(upper.clone()) {
+                out.push(upper);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn infer_playlist_tags(name: &str, description: &str, owner: &str) -> Vec<String> {
+        if owner != "me" {
+            return vec![];
+        }
+        let hay = format!("{} {}", name, description).to_lowercase();
+        let mut out = Vec::new();
+        let rules: [(&str, &[&str]); 4] = [
+            (
+                "SLEEP",
+                &[
+                    "lullaby",
+                    "助眠",
+                    "睡前",
+                    "被窝",
+                    "八音盒",
+                    "梦境",
+                    "暖牛奶",
+                    "sleep",
+                    "bedtime",
+                    "dreamy",
+                ],
+            ),
+            (
+                "FOCUS",
+                &[
+                    "deep work",
+                    "专注",
+                    "心流",
+                    "纯器乐",
+                    "instrumental",
+                    "lo-fi",
+                    "lofi",
+                    "study",
+                    "coding",
+                    "游戏原声",
+                    "soundtrack",
+                    "ost",
+                    "jazzhop",
+                ],
+            ),
+            (
+                "NIGHT",
+                &[
+                    "after hours",
+                    "midnight",
+                    "late-night",
+                    "late night",
+                    "午夜",
+                    "雨夜",
+                    "深夜",
+                    "迷幻",
+                    "nocturne",
+                ],
+            ),
+            (
+                "GROOVE",
+                &[
+                    "bounce",
+                    "2-step",
+                    "ukg",
+                    "garage",
+                    "drill",
+                    "afroswing",
+                    "amapiano",
+                    "future funk",
+                    "kawaii bass",
+                    "hip-hop",
+                    "hip hop",
+                    "pluggnb",
+                    "groove",
+                    "funk",
+                    "afro-k",
+                    "dance",
+                    "club",
+                ],
+            ),
+        ];
+        let is_sleep = rules[0].1.iter().any(|kw| hay.contains(kw));
+        for (tag, keywords) in rules {
+            if tag == "FOCUS" && is_sleep {
+                continue;
+            }
+            if keywords.iter().any(|kw| hay.contains(kw)) {
+                out.push(tag.to_string());
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn record_playlist_play(&self, pid: i64) {
@@ -1342,23 +2687,35 @@ impl Database {
         if pid == LIKED_PLAYLIST_ID {
             return Err("Cannot delete Liked Songs playlist".into());
         }
-        let affected_tracks: Vec<i64> = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare("SELECT num_id FROM playlist_tracks WHERE playlist_id = ?1")
+        let affected_library_tracks: Vec<i64> = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let ids: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT pt.num_id
+                         FROM playlist_tracks pt
+                         JOIN tracks t ON t.num_id = pt.num_id
+                         WHERE pt.playlist_id = ?1
+                           AND t.storage_tier = 'library'
+                           AND t.audio_path IS NOT NULL",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let collected = stmt
+                    .query_map(params![pid], |r| r.get(0))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect();
+                collected
+            };
+            tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![pid])
                 .map_err(|e| e.to_string())?;
-            let ids: Vec<i64> = stmt
-                .query_map(params![pid], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
-            conn.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![pid])
+            tx.execute("DELETE FROM playlists WHERE id = ?1", params![pid])
                 .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM playlists WHERE id = ?1", params![pid])
-                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
             ids
         };
-        for tid in affected_tracks {
+        for tid in affected_library_tracks {
             self.sync_track_tier(tid);
         }
         Ok(())
@@ -1366,48 +2723,57 @@ impl Database {
 
     pub fn add_track_to_playlist(&self, pid: i64, num_id: i64) -> Result<bool, String> {
         let now = now_ms();
-        let inserted = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let exists: bool = conn
-                .query_row(
-                    "SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
-                    params![pid, num_id],
-                    |_| Ok(true),
+        let (inserted, needs_tier_sync) = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO playlist_tracks (playlist_id, num_id, position, added_at)
+                     VALUES (?1, ?2, 0, ?3)",
+                    params![pid, num_id, now],
                 )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .unwrap_or(false);
-            if exists {
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
                 return Ok(false);
             }
-            conn.execute(
-                "INSERT INTO playlist_tracks (playlist_id, num_id, position, added_at)
-                 VALUES (?1, ?2, 0, ?3)",
-                params![pid, num_id, now],
-            )
-            .map_err(|e| e.to_string())?;
             if pid == LIKED_PLAYLIST_ID {
-                let _ = conn.execute(
+                let _ = tx.execute(
                     "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
                     params![num_id, now],
                 );
             }
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
                 params![now, pid],
             );
-            true
+            let is_cache: bool = tx
+                .query_row(
+                    "SELECT 1 FROM tracks WHERE num_id = ?1 AND storage_tier = 'cache' AND audio_path IS NOT NULL LIMIT 1",
+                    params![num_id],
+                    |_| Ok(true),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            tx.commit().map_err(|e| e.to_string())?;
+            (true, is_cache)
         };
-        self.sync_track_tier(num_id);
+        if needs_tier_sync {
+            self.sync_track_tier(num_id);
+        }
         Ok(inserted)
     }
 
     pub fn add_tracks_to_playlist_ordered(&self, pid: i64, num_ids: &[i64]) -> Result<usize, String> {
+        if num_ids.is_empty() {
+            return Ok(0);
+        }
         let now = now_ms();
-        let mut inserted_ids = Vec::new();
-        {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let max_pos: i64 = conn
+        let (inserted_count, cache_tier_ids) = {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let max_pos: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = ?1",
                     params![pid],
@@ -1415,92 +2781,126 @@ impl Database {
                 )
                 .unwrap_or(-1);
 
-            for (idx, &num_id) in num_ids.iter().enumerate() {
-                let exists: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
-                        params![pid, num_id],
-                        |_| Ok(true),
+            let mut inserted_ids = Vec::with_capacity(num_ids.len());
+            {
+                let mut ins_pt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO playlist_tracks (playlist_id, num_id, position, added_at)
+                         VALUES (?1, ?2, ?3, ?4)",
                     )
-                    .optional()
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or(false);
-                if exists {
-                    continue;
+                    .map_err(|e| e.to_string())?;
+                let mut ins_liked = if pid == LIKED_PLAYLIST_ID {
+                    Some(
+                        tx.prepare_cached(
+                            "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+
+                for (idx, &num_id) in num_ids.iter().enumerate() {
+                    let pos = (max_pos + 1) + (idx as i64);
+                    let changed = ins_pt
+                        .execute(params![pid, num_id, pos, now])
+                        .map_err(|e| e.to_string())?;
+                    if changed > 0 {
+                        if let Some(ref mut liked_stmt) = ins_liked {
+                            let _ = liked_stmt.execute(params![num_id, now]);
+                        }
+                        inserted_ids.push(num_id);
+                    }
                 }
-                let pos = (max_pos + 1) + (idx as i64);
-                conn.execute(
-                    "INSERT INTO playlist_tracks (playlist_id, num_id, position, added_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![pid, num_id, pos, now],
-                )
-                .map_err(|e| e.to_string())?;
-                if pid == LIKED_PLAYLIST_ID {
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
-                        params![num_id, now],
-                    );
-                }
-                inserted_ids.push(num_id);
             }
+
             if !inserted_ids.is_empty() {
-                let _ = conn.execute(
+                let _ = tx.execute(
                     "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
                 );
             }
-        }
-        for &tid in &inserted_ids {
+
+            // Only 'cache' tier tracks with an on-disk audio_path need promotion to 'library'
+            let mut to_promote = Vec::new();
+            if !inserted_ids.is_empty() {
+                if let Ok(mut tier_stmt) = tx.prepare_cached(
+                    "SELECT 1 FROM tracks WHERE num_id = ?1 AND storage_tier = 'cache' AND audio_path IS NOT NULL LIMIT 1",
+                ) {
+                    for &tid in &inserted_ids {
+                        let is_cache = tier_stmt
+                            .query_row(params![tid], |_| Ok(true))
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false);
+                        if is_cache {
+                            to_promote.push(tid);
+                        }
+                    }
+                }
+            }
+
+            tx.commit().map_err(|e| e.to_string())?;
+            (inserted_ids.len(), to_promote)
+        };
+        for tid in cache_tier_ids {
             self.sync_track_tier(tid);
         }
-        Ok(inserted_ids.len())
+        Ok(inserted_count)
     }
 
     pub fn get_latest_played_track(&self) -> Option<Value> {
-        let num_id: i64 = {
-            let conn = self.conn.lock().ok()?;
-            conn.query_row(
-                "SELECT num_id FROM tracks
+        let conn = self.read_pool.get()?;
+        let val = conn
+            .prepare_cached(
+                "SELECT t.num_id, t.raw_id, t.name, t.artists_json, t.album_json, t.duration_ms,
+                        t.source_type, t.source_url, t.storage_tier, t.audio_path, t.track_no, t.disc_no, t.play_count
+                 FROM tracks t
                  WHERE NOT (
-                     num_id IN (
-                         SELECT pt.num_id FROM playlist_tracks pt
+                     EXISTS (
+                         SELECT 1 FROM playlist_tracks pt
                          JOIN playlists p ON p.id = pt.playlist_id
-                         WHERE p.owner != 'me'
+                         WHERE pt.num_id = t.num_id AND p.owner != 'me'
                      )
-                     AND num_id NOT IN (
-                         SELECT pt.num_id FROM playlist_tracks pt
+                     AND NOT EXISTS (
+                         SELECT 1 FROM playlist_tracks pt
                          JOIN playlists p ON p.id = pt.playlist_id
-                         WHERE p.owner = 'me'
+                         WHERE pt.num_id = t.num_id AND p.owner = 'me'
                      )
-                     AND num_id NOT IN (SELECT num_id FROM liked_songs)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM liked_songs ls WHERE ls.num_id = t.num_id
+                     )
                  )
-                 ORDER BY CASE WHEN last_played_at > 0 THEN last_played_at ELSE created_at END DESC
+                 ORDER BY CASE WHEN t.last_played_at > 0 THEN t.last_played_at ELSE t.created_at END DESC
                  LIMIT 1",
-                [],
-                |r| r.get(0),
             )
+            .ok()?
+            .query_row([], row_to_track_json)
             .optional()
-            .ok()??
-        };
-        self.get_track_json(num_id)
+            .ok()
+            .flatten();
+        val
     }
 
     pub fn remove_track_from_playlist(&self, pid: i64, num_id: i64) -> Result<(), String> {
         let now = now_ms();
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
                 params![pid, num_id],
             )
             .map_err(|e| e.to_string())?;
             if pid == LIKED_PLAYLIST_ID {
-                let _ = conn.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![num_id]);
+                let _ = tx.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![num_id]);
             }
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
                 params![now, pid],
             );
+            tx.commit().map_err(|e| e.to_string())?;
         }
         self.sync_track_tier(num_id);
         Ok(())
@@ -1510,212 +2910,709 @@ impl Database {
         self.list_playlists_filtered(None)
     }
 
+    fn compute_playlist_summaries_batch(&self, pids: &[i64]) -> HashMap<i64, PlaylistSummary> {
+        let mut results: HashMap<i64, PlaylistSummary> = HashMap::with_capacity(pids.len());
+        if pids.is_empty() {
+            return results;
+        }
+        let Some(conn) = self.read_pool.get() else {
+            return results;
+        };
+
+        struct SummaryAcc {
+            summary: PlaylistSummary,
+            seen_covers: HashSet<String>,
+            seen_artists: HashSet<String>,
+            seen_terms: HashSet<String>,
+            search_parts: Vec<String>,
+            search_len: usize,
+        }
+
+        let mut accs: HashMap<i64, SummaryAcc> = HashMap::with_capacity(pids.len());
+        for &pid in pids {
+            accs.insert(
+                pid,
+                SummaryAcc {
+                    summary: PlaylistSummary::default(),
+                    seen_covers: HashSet::new(),
+                    seen_artists: HashSet::new(),
+                    seen_terms: HashSet::new(),
+                    search_parts: Vec::new(),
+                    search_len: 0,
+                },
+            );
+        }
+
+        let process_row = |acc: &mut SummaryAcc,
+                           num_id: i64,
+                           track_name: String,
+                           search_artists: String,
+                           album_pic: String,
+                           artists_json: String,
+                           album_json: String,
+                           dt: i64| {
+            acc.summary.track_count += 1;
+            acc.summary.total_duration_ms += if dt > 0 { dt } else { 0 };
+
+            let need_artists = acc.summary.preview_artists.len() < 5;
+            let need_covers = acc.summary.preview_covers.len() < 4;
+            let need_tracks = acc.summary.preview_tracks.len() < 5;
+            let need_search = acc.search_len < 4000;
+            if !need_artists && !need_covers && !need_tracks && !need_search {
+                return;
+            }
+
+            let mut first_artist = String::new();
+            if need_artists || need_tracks || need_search {
+                if !search_artists.is_empty() {
+                    for raw_name in search_artists.split('\n') {
+                        let clean = raw_name.trim();
+                        if clean.is_empty()
+                            || clean.eq_ignore_ascii_case("unknown")
+                            || clean.eq_ignore_ascii_case("unknown artist")
+                        {
+                            continue;
+                        }
+                        if first_artist.is_empty() {
+                            first_artist = clean.to_string();
+                        }
+                        if acc.summary.preview_artists.len() < 5 || acc.search_len < 4000 {
+                            let lower = clean.to_lowercase();
+                            if acc.summary.preview_artists.len() < 5
+                                && acc.seen_artists.insert(lower.clone())
+                            {
+                                acc.summary.preview_artists.push(clean.to_string());
+                            }
+                            if acc.search_len < 4000 && acc.seen_terms.insert(lower.clone()) {
+                                acc.search_len += lower.len() + 1;
+                                acc.search_parts.push(lower);
+                            }
+                        } else if !need_tracks {
+                            break;
+                        }
+                    }
+                } else if artists_json != "[]" {
+                    if let Ok(arr) = serde_json::from_str::<Vec<FastArtist>>(&artists_json) {
+                        for a in arr {
+                            if let Some(an) = a.name {
+                                let clean = an.trim();
+                                if clean.is_empty()
+                                    || clean.eq_ignore_ascii_case("unknown")
+                                    || clean.eq_ignore_ascii_case("unknown artist")
+                                {
+                                    continue;
+                                }
+                                if first_artist.is_empty() {
+                                    first_artist = clean.to_string();
+                                }
+                                if acc.summary.preview_artists.len() < 5 || acc.search_len < 4000 {
+                                    let lower = clean.to_lowercase();
+                                    if acc.summary.preview_artists.len() < 5
+                                        && acc.seen_artists.insert(lower.clone())
+                                    {
+                                        acc.summary.preview_artists.push(clean.to_string());
+                                    }
+                                    if acc.search_len < 4000 && acc.seen_terms.insert(lower.clone())
+                                    {
+                                        acc.search_len += lower.len() + 1;
+                                        acc.search_parts.push(lower);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if need_covers {
+                let mut candidate_pic = album_pic;
+                if candidate_pic.is_empty() && !album_json.is_empty() && album_json != "{}" {
+                    if let Ok(al) = serde_json::from_str::<FastAlbum>(&album_json) {
+                        if let Some(p) = al.pic_url {
+                            candidate_pic = p;
+                        }
+                    }
+                }
+                let clean_pic = candidate_pic.trim();
+                if !clean_pic.is_empty()
+                    && clean_pic != BLANK_COVER_URL
+                    && !clean_pic.contains("126.net")
+                    && acc.seen_covers.insert(clean_pic.to_string())
+                {
+                    acc.summary.preview_covers.push(clean_pic.to_string());
+                }
+            }
+
+            if need_tracks {
+                let mut tm = Map::new();
+                tm.insert("id".into(), Value::from(num_id));
+                tm.insert("name".into(), Value::String(track_name.clone()));
+                tm.insert("artist".into(), Value::String(first_artist));
+                tm.insert("dt".into(), Value::from(dt));
+                acc.summary.preview_tracks.push(Value::Object(tm));
+            }
+
+            if acc.search_len < 4000 {
+                let tn_lower = track_name.trim().to_lowercase();
+                if !tn_lower.is_empty() && acc.seen_terms.insert(tn_lower.clone()) {
+                    acc.search_len += tn_lower.len() + 1;
+                    acc.search_parts.push(tn_lower);
+                }
+            }
+        };
+
+        // 1. Liked playlist uses `ORDER BY pt.added_at DESC, pt.position ASC`
+        if pids.contains(&LIKED_PLAYLIST_ID) {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT t.num_id, t.name, t.search_artists, t.album_pic,
+                        CASE WHEN t.search_artists = '' THEN t.artists_json ELSE '' END,
+                        CASE WHEN t.album_pic = '' THEN t.album_json ELSE '' END,
+                        t.duration_ms
+                 FROM playlist_tracks pt
+                 JOIN tracks t ON t.num_id = pt.num_id
+                 WHERE pt.playlist_id = 1
+                 ORDER BY pt.added_at DESC, pt.position ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    ))
+                }) {
+                    if let Some(acc) = accs.get_mut(&LIKED_PLAYLIST_ID) {
+                        for (num_id, name, sa, pic, aj, alj, dt) in rows.filter_map(Result::ok) {
+                            process_row(acc, num_id, name, sa, pic, aj, alj, dt);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. All other missing playlists in ONE single batched query using idx_playlist_tracks_pid_pos
+        let other_pids: Vec<i64> = pids
+            .iter()
+            .copied()
+            .filter(|&pid| pid != LIKED_PLAYLIST_ID)
+            .collect();
+        if !other_pids.is_empty() {
+            let placeholders: String = other_pids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT pt.playlist_id, t.num_id, t.name, t.search_artists, t.album_pic,
+                        CASE WHEN t.search_artists = '' THEN t.artists_json ELSE '' END,
+                        CASE WHEN t.album_pic = '' THEN t.album_json ELSE '' END,
+                        t.duration_ms
+                 FROM playlist_tracks pt
+                 JOIN tracks t ON t.num_id = pt.num_id
+                 WHERE pt.playlist_id IN ({})
+                 ORDER BY pt.playlist_id ASC, pt.position ASC, pt.added_at ASC",
+                placeholders
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    ))
+                }) {
+                    for (pid, num_id, name, sa, pic, aj, alj, dt) in rows.filter_map(Result::ok) {
+                        if let Some(acc) = accs.get_mut(&pid) {
+                            process_row(acc, num_id, name, sa, pic, aj, alj, dt);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (pid, mut acc) in accs {
+            acc.summary.search_index = acc.search_parts.join(" · ");
+            results.insert(pid, acc.summary);
+        }
+
+        // Persist freshly computed summaries into SQLite materialized cache (trigger-invalidated on writes)
+        if !results.is_empty() {
+            if let Ok(mut wconn) = self.conn.lock() {
+                if let Ok(tx) = wconn.transaction() {
+                    if let Ok(mut ins) = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO playlist_summary_cache (
+                            playlist_id, track_count, total_duration_ms,
+                            preview_covers_json, preview_artists_json, preview_tracks_json, search_index
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    ) {
+                        for (&pid, s) in &results {
+                            // Store covers & artists as '\n'-delimited strings to skip JSON parsing on read
+                            let covers_raw = s.preview_covers.join("\n");
+                            let artists_raw = s.preview_artists.join("\n");
+                            let tracks_j = serde_json::to_string(&s.preview_tracks)
+                                .unwrap_or_else(|_| "[]".into());
+                            let _ = ins.execute(params![
+                                pid,
+                                s.track_count,
+                                s.total_duration_ms,
+                                covers_raw,
+                                artists_raw,
+                                tracks_j,
+                                s.search_index
+                            ]);
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        }
+
+        results
+    }
+
     pub fn list_playlists_filtered(&self, owner_filter: Option<&str>) -> Vec<Value> {
-        let rows: Vec<(i64, String, String, String, String, i64, i64, i64)> = {
-            let Ok(conn) = self.conn.lock() else {
+        struct RawPlaylistRow {
+            id: i64,
+            name: String,
+            desc: String,
+            cover: String,
+            owner: String,
+            pinned: i64,
+            sort_order: i64,
+            tags_raw: String,
+            created_at: i64,
+            updated_at: i64,
+            last_played_at: i64,
+            cached_summary: Option<PlaylistSummary>,
+        }
+
+        let rows: Vec<RawPlaylistRow> = {
+            let Some(conn) = self.read_pool.get() else {
                 return vec![];
             };
-            let mut stmt = match conn.prepare(
-                "SELECT id, name, description, cover_url, owner, created_at, updated_at, last_played_at
-                 FROM playlists
-                 ORDER BY CASE WHEN id = 1 THEN 0 ELSE 1 END, last_played_at DESC, updated_at DESC, id DESC",
-            ) {
+            let (sql, bind_owner): (&str, Option<&str>) = match owner_filter {
+                Some("me") => (
+                    "SELECT p.id, p.name, p.description, p.cover_url, COALESCE(p.owner, 'me'),
+                            COALESCE(p.pinned, 0), COALESCE(p.sort_order, 0), COALESCE(p.tags, ''),
+                            p.created_at, p.updated_at, COALESCE(p.last_played_at, 0),
+                            c.track_count, c.total_duration_ms, c.preview_covers_json,
+                            c.preview_artists_json, c.preview_tracks_json, c.search_index
+                     FROM playlists p
+                     LEFT JOIN playlist_summary_cache c ON c.playlist_id = p.id
+                     WHERE COALESCE(p.owner, 'me') = 'me'
+                     ORDER BY CASE WHEN p.id = 1 THEN 0 ELSE 1 END, p.last_played_at DESC, p.updated_at DESC, p.id DESC",
+                    None,
+                ),
+                Some("family") => (
+                    "SELECT p.id, p.name, p.description, p.cover_url, COALESCE(p.owner, 'me'),
+                            COALESCE(p.pinned, 0), COALESCE(p.sort_order, 0), COALESCE(p.tags, ''),
+                            p.created_at, p.updated_at, COALESCE(p.last_played_at, 0),
+                            c.track_count, c.total_duration_ms, c.preview_covers_json,
+                            c.preview_artists_json, c.preview_tracks_json, c.search_index
+                     FROM playlists p
+                     LEFT JOIN playlist_summary_cache c ON c.playlist_id = p.id
+                     WHERE COALESCE(p.owner, 'me') != 'me'
+                     ORDER BY CASE WHEN p.id = 1 THEN 0 ELSE 1 END, p.last_played_at DESC, p.updated_at DESC, p.id DESC",
+                    None,
+                ),
+                Some(other) => (
+                    "SELECT p.id, p.name, p.description, p.cover_url, COALESCE(p.owner, 'me'),
+                            COALESCE(p.pinned, 0), COALESCE(p.sort_order, 0), COALESCE(p.tags, ''),
+                            p.created_at, p.updated_at, COALESCE(p.last_played_at, 0),
+                            c.track_count, c.total_duration_ms, c.preview_covers_json,
+                            c.preview_artists_json, c.preview_tracks_json, c.search_index
+                     FROM playlists p
+                     LEFT JOIN playlist_summary_cache c ON c.playlist_id = p.id
+                     WHERE COALESCE(p.owner, 'me') = ?1
+                     ORDER BY CASE WHEN p.id = 1 THEN 0 ELSE 1 END, p.last_played_at DESC, p.updated_at DESC, p.id DESC",
+                    Some(other),
+                ),
+                None => (
+                    "SELECT p.id, p.name, p.description, p.cover_url, COALESCE(p.owner, 'me'),
+                            COALESCE(p.pinned, 0), COALESCE(p.sort_order, 0), COALESCE(p.tags, ''),
+                            p.created_at, p.updated_at, COALESCE(p.last_played_at, 0),
+                            c.track_count, c.total_duration_ms, c.preview_covers_json,
+                            c.preview_artists_json, c.preview_tracks_json, c.search_index
+                     FROM playlists p
+                     LEFT JOIN playlist_summary_cache c ON c.playlist_id = p.id
+                     ORDER BY CASE WHEN p.id = 1 THEN 0 ELSE 1 END, p.last_played_at DESC, p.updated_at DESC, p.id DESC",
+                    None,
+                ),
+            };
+            let mut stmt = match conn.prepare_cached(sql) {
                 Ok(s) => s,
                 Err(_) => return vec![],
             };
-            stmt.query_map([], |r| {
+            let mapper = |r: &Row<'_>| -> rusqlite::Result<RawPlaylistRow> {
+                let cached_tc: Option<i64> = r.get(11)?;
+                let cached_summary = if let Some(tc) = cached_tc {
+                    let td: i64 = r.get::<_, Option<i64>>(12)?.unwrap_or(0);
+                    let covers_raw: String = r.get::<_, Option<String>>(13)?.unwrap_or_default();
+                    let artists_raw: String = r.get::<_, Option<String>>(14)?.unwrap_or_default();
+                    let tracks_j: String = r.get::<_, Option<String>>(15)?.unwrap_or_default();
+                    let search_index: String = r.get::<_, Option<String>>(16)?.unwrap_or_default();
+                    let preview_covers: Vec<String> = if covers_raw.starts_with('[') {
+                        serde_json::from_str(&covers_raw).unwrap_or_default()
+                    } else if covers_raw.is_empty() {
+                        Vec::new()
+                    } else {
+                        covers_raw.split('\n').map(str::to_string).collect()
+                    };
+                    let preview_artists: Vec<String> = if artists_raw.starts_with('[') {
+                        serde_json::from_str(&artists_raw).unwrap_or_default()
+                    } else if artists_raw.is_empty() {
+                        Vec::new()
+                    } else {
+                        artists_raw.split('\n').map(str::to_string).collect()
+                    };
+                    Some(PlaylistSummary {
+                        track_count: tc,
+                        total_duration_ms: td,
+                        preview_covers,
+                        preview_artists,
+                        preview_tracks: serde_json::from_str(&tracks_j).unwrap_or_default(),
+                        search_index,
+                    })
+                } else {
+                    None
+                };
+                Ok(RawPlaylistRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    desc: r.get(2)?,
+                    cover: r.get(3)?,
+                    owner: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "me".to_string()),
+                    pinned: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    sort_order: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    tags_raw: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                    last_played_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                    cached_summary,
+                })
+            };
+            let iter_res = match bind_owner {
+                Some(o) => stmt.query_map(params![o], mapper),
+                None => stmt.query_map([], mapper),
+            };
+            iter_res
+                .ok()
+                .map(|iter| iter.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        };
+
+        let missing_pids: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.cached_summary.is_none())
+            .map(|r| r.id)
+            .collect();
+        let mut computed_map = if missing_pids.is_empty() {
+            HashMap::new()
+        } else {
+            self.compute_playlist_summaries_batch(&missing_pids)
+        };
+
+        rows.into_iter()
+            .map(|row| {
+                let summary = row
+                    .cached_summary
+                    .or_else(|| computed_map.remove(&row.id))
+                    .unwrap_or_default();
+                let custom_cover = !row.cover.is_empty()
+                    && row.cover != BLANK_COVER_URL
+                    && !row.cover.contains("126.net");
+                let final_cover = if custom_cover {
+                    row.cover
+                } else if let Some(first) = summary.preview_covers.first() {
+                    first.clone()
+                } else {
+                    BLANK_COVER_URL.to_string()
+                };
+                let tags_custom = !row.tags_raw.trim().is_empty();
+                let tags: Vec<Value> = Self::parse_tags_list(&row.tags_raw)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
+                let inferred_tags: Vec<Value> = if tags_custom {
+                    vec![]
+                } else {
+                    Self::infer_playlist_tags(&row.name, &row.desc, &row.owner)
+                        .into_iter()
+                        .map(Value::String)
+                        .collect()
+                };
+                let nickname = if row.owner == "me" {
+                    "Oto".to_string()
+                } else {
+                    row.owner.clone()
+                };
+                let creator = Map::from_iter([
+                    (
+                        "avatarUrl".to_string(),
+                        Value::String(BLANK_COVER_URL.to_string()),
+                    ),
+                    ("nickname".to_string(), Value::String(nickname)),
+                    ("userId".to_string(), Value::from(1)),
+                ]);
+
+                let obj = Map::from_iter([
+                    ("Subscribed".to_string(), Value::Bool(true)),
+                    ("coverImgUrl".to_string(), Value::String(final_cover.clone())),
+                    ("createTime".to_string(), Value::from(row.created_at)),
+                    ("creator".to_string(), Value::Object(creator)),
+                    ("description".to_string(), Value::String(row.desc)),
+                    ("id".to_string(), Value::from(row.id)),
+                    ("inferredTags".to_string(), Value::Array(inferred_tags)),
+                    ("lastPlayedAt".to_string(), Value::from(row.last_played_at)),
+                    ("name".to_string(), Value::String(row.name)),
+                    ("owner".to_string(), Value::String(row.owner)),
+                    ("picUrl".to_string(), Value::String(final_cover)),
+                    ("pinned".to_string(), Value::Bool(row.pinned != 0)),
+                    ("playCount".to_string(), Value::from(0)),
+                    (
+                        "previewArtists".to_string(),
+                        Value::Array(
+                            summary
+                                .preview_artists
+                                .into_iter()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "previewCovers".to_string(),
+                        Value::Array(
+                            summary
+                                .preview_covers
+                                .into_iter()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "previewTracks".to_string(),
+                        Value::Array(summary.preview_tracks),
+                    ),
+                    ("privacy".to_string(), Value::from(0)),
+                    ("searchIndex".to_string(), Value::String(summary.search_index)),
+                    ("sortOrder".to_string(), Value::from(row.sort_order)),
+                    (
+                        "specialType".to_string(),
+                        Value::from(if row.id == LIKED_PLAYLIST_ID { 5 } else { 0 }),
+                    ),
+                    ("subscribed".to_string(), Value::Bool(false)),
+                    ("tags".to_string(), Value::Array(tags)),
+                    ("tagsCustom".to_string(), Value::Bool(tags_custom)),
+                    (
+                        "totalDurationMs".to_string(),
+                        Value::from(summary.total_duration_ms),
+                    ),
+                    ("trackCount".to_string(), Value::from(summary.track_count)),
+                    ("updateTime".to_string(), Value::from(row.updated_at)),
+                ]);
+                Value::Object(obj)
+            })
+            .collect()
+    }
+
+    pub fn get_playlist_detail(&self, pid: i64) -> Option<Value> {
+        let conn = self.read_pool.get()?;
+        let meta: (i64, String, String, String, String, i64, i64, String, i64, i64) = conn
+            .prepare_cached(
+                "SELECT id, name, description, cover_url, owner,
+                        COALESCE(pinned, 0), COALESCE(sort_order, 0), COALESCE(tags, ''),
+                        created_at, updated_at
+                 FROM playlists WHERE id = ?1",
+            )
+            .ok()?
+            .query_row(params![pid], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
                     r.get(3)?,
                     r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "me".to_string()),
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    r.get(8)?,
+                    r.get(9)?,
                 ))
             })
-            .ok()
-            .map(|iter| iter.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+            .optional()
+            .ok()??;
+
+        let (id, name, desc, cover, owner, pinned, sort_order, tags_raw, created_at, updated_at) =
+            meta;
+
+        // Single batched LEFT JOIN eliminating 1+N track lookups AND duplicate playlist_summary pass
+        let join_sql = if pid == LIKED_PLAYLIST_ID {
+            "SELECT pt.num_id,
+                    t.num_id, t.raw_id, t.name, t.artists_json, t.album_json, t.duration_ms,
+                    t.source_type, t.source_url, t.storage_tier, t.audio_path, t.track_no, t.disc_no, t.play_count,
+                    t.album_pic
+             FROM playlist_tracks pt
+             LEFT JOIN tracks t ON t.num_id = pt.num_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.added_at DESC, pt.position ASC"
+        } else {
+            "SELECT pt.num_id,
+                    t.num_id, t.raw_id, t.name, t.artists_json, t.album_json, t.duration_ms,
+                    t.source_type, t.source_url, t.storage_tier, t.audio_path, t.track_no, t.disc_no, t.play_count,
+                    t.album_pic
+             FROM playlist_tracks pt
+             LEFT JOIN tracks t ON t.num_id = pt.num_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC, pt.added_at ASC"
         };
 
-        rows.into_iter()
-            .filter(|(_, _, _, _, owner, _, _, _)| match owner_filter {
-                Some("me") => owner == "me",
-                Some("family") => owner != "me",
-                Some(other) => owner == other,
-                None => true,
-            })
-            .map(|(id, name, desc, cover, owner, created_at, updated_at, last_played_at)| {
-                let (track_count, first_cover) = self.playlist_stats_and_cover(id);
-                let final_cover = if !cover.is_empty() && !cover.contains("126.net") {
-                    cover
-                } else if !first_cover.is_empty() {
-                    first_cover
-                } else {
-                    BLANK_COVER_URL.to_string()
-                };
-                json!({
-                    "id": id,
-                    "name": name,
-                    "description": desc,
-                    "owner": owner,
-                    "coverImgUrl": final_cover,
-                    "picUrl": final_cover,
-                    "trackCount": track_count,
-                    "playCount": 0,
-                    "createTime": created_at,
-                    "updateTime": updated_at,
-                    "lastPlayedAt": last_played_at,
-                    "Subscribed": true,
-                    "subscribed": false,
-                    "privacy": 0,
-                    "specialType": if id == LIKED_PLAYLIST_ID { 5 } else { 0 },
-                    "creator": {
-                        "userId": 1,
-                        "nickname": if owner == "me" { "Oto" } else { &owner },
-                        "avatarUrl": BLANK_COVER_URL
+        let mut stmt = conn.prepare_cached(join_sql).ok()?;
+        let mut tracks: Vec<Value> = Vec::new();
+        let mut privileges: Vec<Value> = Vec::new();
+        let mut track_id_objs: Vec<Value> = Vec::new();
+        let mut total_duration_ms: i64 = 0;
+        let mut first_cover: Option<String> = None;
+        let need_first_cover =
+            cover.is_empty() || cover == BLANK_COVER_URL || cover.contains("126.net");
+        let mut json_cache = TrackJsonCache::new();
+
+        let mut rows = stmt.query(params![pid]).ok()?;
+        while let Ok(Some(r)) = rows.next() {
+            let pt_num_id: i64 = match r.get(0) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let mut tid_obj = Map::new();
+            tid_obj.insert("id".into(), Value::from(pt_num_id));
+            track_id_objs.push(Value::Object(tid_obj));
+
+            let t_num_id: Option<i64> = r.get(1).ok().flatten();
+            if let Some(tid) = t_num_id {
+                let raw_id: String = r.get(2).unwrap_or_default();
+                let t_name: String = r.get(3).unwrap_or_default();
+                let artists_str: String = r.get(4).unwrap_or_default();
+                let album_str: String = r.get(5).unwrap_or_default();
+                let raw_dt: i64 = r.get(6).unwrap_or(0);
+                let source_type: String = r.get(7).unwrap_or_default();
+                let source_url: Option<String> = r.get(8).ok().flatten();
+                let storage_tier: String = r.get(9).unwrap_or_default();
+                let audio_path: Option<String> = r.get(10).ok().flatten();
+                let track_no: i64 = r.get(11).unwrap_or(1);
+                let disc_no: String = r.get(12).unwrap_or_else(|_| "1".to_string());
+                let play_count: i64 = r.get(13).unwrap_or(0);
+                let album_pic: String = r.get::<_, Option<String>>(14).ok().flatten().unwrap_or_default();
+
+                if raw_dt > 0 {
+                    total_duration_ms += raw_dt;
+                }
+                let (ar, al) = json_cache.parse_ar_al(&artists_str, &album_str);
+                if need_first_cover && first_cover.is_none() {
+                    if !album_pic.is_empty()
+                        && album_pic != BLANK_COVER_URL
+                        && !album_pic.contains("126.net")
+                    {
+                        first_cover = Some(album_pic);
+                    } else if let Some(pic) = al
+                        .get("picUrl")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                    {
+                        if !pic.is_empty() && pic != BLANK_COVER_URL && !pic.contains("126.net") {
+                            first_cover = Some(pic.to_string());
+                        }
                     }
-                })
-            })
-            .collect()
-    }
+                }
+                let track = assemble_track_json(
+                    tid,
+                    raw_id,
+                    t_name,
+                    ar,
+                    al,
+                    raw_dt,
+                    source_type,
+                    source_url,
+                    storage_tier,
+                    audio_path,
+                    track_no,
+                    disc_no,
+                    play_count,
+                );
+                privileges.push(build_privilege_json(tid));
+                tracks.push(track);
+            }
+        }
 
-    fn playlist_stats_and_cover(&self, pid: i64) -> (i64, String) {
-        let Ok(conn) = self.conn.lock() else {
-            return (0, String::new());
-        };
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?1",
-                params![pid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let album_str: Option<String> = conn
-            .query_row(
-                if pid == LIKED_PLAYLIST_ID {
-                    "SELECT t.album_json
-                     FROM playlist_tracks pt
-                     JOIN tracks t ON t.num_id = pt.num_id
-                     WHERE pt.playlist_id = ?1
-                     ORDER BY pt.added_at DESC, pt.position ASC LIMIT 1"
-                } else {
-                    "SELECT t.album_json
-                     FROM playlist_tracks pt
-                     JOIN tracks t ON t.num_id = pt.num_id
-                     WHERE pt.playlist_id = ?1
-                     ORDER BY pt.position ASC, pt.added_at ASC LIMIT 1"
-                },
-                params![pid],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-
-        let cover = album_str
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| {
-                v.get("picUrl")
-                    .and_then(|p| p.as_str())
-                    .map(|s| s.to_string())
-            })
-            .filter(|s| !s.contains("126.net"))
-            .unwrap_or_default();
-        (count, cover)
-    }
-
-    pub fn get_playlist_detail(&self, pid: i64) -> Option<Value> {
-        let meta: Option<(i64, String, String, String, String, i64, i64)> = {
-            let conn = self.conn.lock().ok()?;
-            conn.query_row(
-                "SELECT id, name, description, cover_url, owner, created_at, updated_at
-                 FROM playlists WHERE id = ?1",
-                params![pid],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "me".to_string()),
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()
-        };
-
-        let (id, name, desc, cover, owner, created_at, updated_at) = meta?;
-        let track_ids: Vec<i64> = {
-            let conn = self.conn.lock().ok()?;
-            let mut stmt = conn
-                .prepare(if pid == LIKED_PLAYLIST_ID {
-                    "SELECT num_id FROM playlist_tracks
-                     WHERE playlist_id = ?1
-                     ORDER BY added_at DESC, position ASC"
-                } else {
-                    "SELECT num_id FROM playlist_tracks
-                     WHERE playlist_id = ?1
-                     ORDER BY position ASC, added_at ASC"
-                })
-                .ok()?;
-            let rows = stmt
-                .query_map(params![pid], |r| r.get(0))
-                .ok()?
-                .filter_map(Result::ok)
-                .collect();
-            rows
-        };
-
-        let tracks: Vec<Value> = track_ids
-            .iter()
-            .filter_map(|tid| self.get_track_json(*tid))
-            .collect();
-        let privileges: Vec<Value> = tracks
-            .iter()
-            .filter_map(|t| t.get("privilege").cloned())
-            .collect();
-        let track_id_objs: Vec<Value> = track_ids.iter().map(|tid| json!({ "id": tid })).collect();
-
-        let (_, first_cover) = self.playlist_stats_and_cover(pid);
-        let final_cover = if !cover.is_empty() && !cover.contains("126.net") {
+        let final_cover = if !need_first_cover {
             cover
-        } else if !first_cover.is_empty() {
-            first_cover
+        } else if let Some(first) = first_cover {
+            first
         } else {
             BLANK_COVER_URL.to_string()
         };
+        let tags_custom = !tags_raw.trim().is_empty();
+        let tags: Vec<Value> = Self::parse_tags_list(&tags_raw)
+            .into_iter()
+            .map(Value::String)
+            .collect();
+        let inferred_tags: Vec<Value> = if tags_custom {
+            vec![]
+        } else {
+            Self::infer_playlist_tags(&name, &desc, &owner)
+                .into_iter()
+                .map(Value::String)
+                .collect()
+        };
+        let track_count = tracks.len();
+        let nickname = if owner == "me" {
+            "Oto".to_string()
+        } else {
+            owner.clone()
+        };
 
-        Some(json!({
-            "code": 200,
-            "playlist": {
-                "id": id,
-                "name": name,
-                "description": desc,
-                "owner": owner,
-                "coverImgUrl": final_cover,
-                "trackCount": tracks.len(),
-                "playCount": 0,
-                "createTime": created_at,
-                "updateTime": updated_at,
-                "subscribed": false,
-                "specialType": if id == LIKED_PLAYLIST_ID { 5 } else { 0 },
-                "creator": {
-                    "userId": 1,
-                    "nickname": if owner == "me" { "Oto" } else { &owner },
-                    "avatarUrl": BLANK_COVER_URL
-                },
-                "trackIds": track_id_objs,
-                "tracks": tracks
-            },
-            "privileges": privileges
-        }))
+        let mut creator = Map::new();
+        creator.insert("userId".into(), Value::from(1));
+        creator.insert("nickname".into(), Value::String(nickname));
+        creator.insert("avatarUrl".into(), Value::String(BLANK_COVER_URL.to_string()));
+
+        // Move Vec<Value> directly into Value::Array (O(1) pointer move; avoids serde_json::json! full deep-copy!)
+        let mut playlist_obj = Map::new();
+        playlist_obj.insert("id".into(), Value::from(id));
+        playlist_obj.insert("name".into(), Value::String(name));
+        playlist_obj.insert("description".into(), Value::String(desc));
+        playlist_obj.insert("owner".into(), Value::String(owner));
+        playlist_obj.insert("pinned".into(), Value::Bool(pinned != 0));
+        playlist_obj.insert("sortOrder".into(), Value::from(sort_order));
+        playlist_obj.insert("tags".into(), Value::Array(tags));
+        playlist_obj.insert("inferredTags".into(), Value::Array(inferred_tags));
+        playlist_obj.insert("tagsCustom".into(), Value::Bool(tags_custom));
+        playlist_obj.insert("totalDurationMs".into(), Value::from(total_duration_ms));
+        playlist_obj.insert("coverImgUrl".into(), Value::String(final_cover));
+        playlist_obj.insert("trackCount".into(), Value::from(track_count));
+        playlist_obj.insert("playCount".into(), Value::from(0));
+        playlist_obj.insert("createTime".into(), Value::from(created_at));
+        playlist_obj.insert("updateTime".into(), Value::from(updated_at));
+        playlist_obj.insert("subscribed".into(), Value::Bool(false));
+        playlist_obj.insert(
+            "specialType".into(),
+            Value::from(if id == LIKED_PLAYLIST_ID { 5 } else { 0 }),
+        );
+        playlist_obj.insert("creator".into(), Value::Object(creator));
+        playlist_obj.insert("trackIds".into(), Value::Array(track_id_objs));
+        playlist_obj.insert("tracks".into(), Value::Array(tracks));
+
+        let mut root = Map::new();
+        root.insert("code".into(), Value::from(200));
+        root.insert("playlist".into(), Value::Object(playlist_obj));
+        root.insert("privileges".into(), Value::Array(privileges));
+        Some(Value::Object(root))
     }
 
     pub fn get_cached_lyrics(&self, num_id: i64) -> Option<(String, String)> {
@@ -1724,24 +3621,25 @@ impl Database {
     }
 
     pub fn get_cached_lyrics_entry(&self, num_id: i64) -> Option<(String, String, i64)> {
-        let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT lrc, tlyric, updated_at FROM lyrics_cache WHERE num_id = ?1",
-            params![num_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let conn = self.read_pool.get()?;
+        let val = conn
+            .prepare_cached("SELECT lrc, tlyric, updated_at FROM lyrics_cache WHERE num_id = ?1")
+            .ok()?
+            .query_row(params![num_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .ok()
+            .flatten();
+        val
     }
 
     pub fn save_lyrics(&self, num_id: i64, lrc: &str, tlyric: &str) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT OR REPLACE INTO lyrics_cache (num_id, lrc, tlyric, updated_at)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![num_id, lrc, tlyric, now_ms()],
-            );
+            ) {
+                let _ = stmt.execute(params![num_id, lrc, tlyric, now_ms()]);
+            }
         }
     }
 
@@ -1749,39 +3647,51 @@ impl Database {
     // Local Folders & Library Management
     // ------------------------------------------------------------------------
 
-    pub fn list_local_folders(&self) -> Vec<Value> {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return vec![],
+    fn folder_prefix_bounds(path: &str) -> (String, String) {
+        let prefix = if path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{}/", path)
         };
-        let mut stmt = match conn.prepare("SELECT path FROM local_folders ORDER BY added_at ASC") {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        let paths: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
-            .ok()
-            .map(|rows| rows.filter_map(Result::ok).collect())
-            .unwrap_or_default();
+        // '/' is ASCII 0x2F, '0' is ASCII 0x30 -> exact B-Tree range bound for prefix match
+        let mut upper = prefix[..prefix.len() - 1].to_string();
+        upper.push('0');
+        (prefix, upper)
+    }
 
-        let mut out = Vec::new();
-        for p in paths {
-            let prefix = if p.ends_with('/') {
-                p.clone()
-            } else {
-                format!("{}/", p)
+    pub fn list_local_folders(&self) -> Vec<Value> {
+        let Some(conn) = self.read_pool.get() else {
+            return vec![];
+        };
+        let paths: Vec<String> = {
+            let mut stmt = match conn.prepare_cached("SELECT path FROM local_folders ORDER BY added_at ASC") {
+                Ok(s) => s,
+                Err(_) => return vec![],
             };
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM tracks WHERE storage_tier = 'local' AND (audio_path = ?1 OR substr(audio_path, 1, length(?2)) = ?2)",
-                    params![p, prefix],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            out.push(json!({
-                "path": p,
-                "trackCount": count
-            }));
+            let collected = stmt
+                .query_map([], |r| r.get(0))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            collected
+        };
+
+        let mut out = Vec::with_capacity(paths.len());
+        if let Ok(mut cnt_stmt) = conn.prepare_cached(
+            "SELECT COUNT(*) FROM tracks
+             WHERE storage_tier = 'local'
+               AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))",
+        ) {
+            for p in paths {
+                let (prefix, upper) = Self::folder_prefix_bounds(&p);
+                let count: i64 = cnt_stmt
+                    .query_row(params![p, prefix, upper], |r| r.get(0))
+                    .unwrap_or(0);
+                out.push(json!({
+                    "path": p,
+                    "trackCount": count
+                }));
+            }
         }
         out
     }
@@ -1802,51 +3712,62 @@ impl Database {
     }
 
     pub fn remove_local_folder_tracks(&self, path_prefix: &str) -> usize {
-        let Ok(conn) = self.conn.lock() else { return 0 };
-        let prefix = if path_prefix.ends_with('/') {
-            path_prefix.to_string()
-        } else {
-            format!("{}/", path_prefix)
-        };
+        let Ok(mut conn) = self.conn.lock() else { return 0 };
+        let (prefix, upper) = Self::folder_prefix_bounds(path_prefix);
 
-        let num_ids: Vec<i64> = {
-            let mut stmt = match conn.prepare(
-                "SELECT num_id FROM tracks WHERE storage_tier = 'local' AND (audio_path = ?1 OR substr(audio_path, 1, length(?2)) = ?2)",
-            ) {
-                Ok(s) => s,
-                Err(_) => return 0,
-            };
-            stmt.query_map(params![path_prefix, prefix], |r| r.get(0))
-                .ok()
-                .map(|rows| rows.filter_map(Result::ok).collect())
-                .unwrap_or_default()
-        };
-
-        for id in &num_ids {
-            let _ = conn.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![id]);
-            let _ = conn.execute(
-                "DELETE FROM playlist_tracks WHERE num_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute("DELETE FROM lyrics_cache WHERE num_id = ?1", params![id]);
-            let _ = conn.execute("DELETE FROM tracks WHERE num_id = ?1", params![id]);
-        }
-        num_ids.len()
+        let Ok(tx) = conn.transaction() else { return 0 };
+        // Single set-based cascade delete using idx_tracks_local_audio_path (zero per-row round-trips)
+        let _ = tx.execute(
+            "DELETE FROM liked_songs WHERE num_id IN (
+                 SELECT num_id FROM tracks
+                 WHERE storage_tier = 'local'
+                   AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))
+             )",
+            params![path_prefix, prefix, upper],
+        );
+        let _ = tx.execute(
+            "DELETE FROM playlist_tracks WHERE num_id IN (
+                 SELECT num_id FROM tracks
+                 WHERE storage_tier = 'local'
+                   AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))
+             )",
+            params![path_prefix, prefix, upper],
+        );
+        let _ = tx.execute(
+            "DELETE FROM lyrics_cache WHERE num_id IN (
+                 SELECT num_id FROM tracks
+                 WHERE storage_tier = 'local'
+                   AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))
+             )",
+            params![path_prefix, prefix, upper],
+        );
+        let deleted = tx
+            .execute(
+                "DELETE FROM tracks
+                 WHERE storage_tier = 'local'
+                   AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))",
+                params![path_prefix, prefix, upper],
+            )
+            .unwrap_or(0);
+        let _ = tx.commit();
+        deleted
     }
 
     pub fn prune_missing_local_tracks(&self) -> usize {
-        let Ok(conn) = self.conn.lock() else { return 0 };
         let rows: Vec<(i64, Option<String>)> = {
+            let Some(conn) = self.read_pool.get() else { return 0 };
             let mut stmt = match conn
-                .prepare("SELECT num_id, audio_path FROM tracks WHERE storage_tier = 'local'")
+                .prepare_cached("SELECT num_id, audio_path FROM tracks WHERE storage_tier = 'local'")
             {
                 Ok(s) => s,
                 Err(_) => return 0,
             };
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            let collected = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                 .ok()
                 .map(|rows| rows.filter_map(Result::ok).collect())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            collected
         };
 
         let mut missing = Vec::new();
@@ -1857,14 +3778,25 @@ impl Database {
             }
         }
 
-        for id in &missing {
-            let _ = conn.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![id]);
-            let _ = conn.execute(
-                "DELETE FROM playlist_tracks WHERE num_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute("DELETE FROM lyrics_cache WHERE num_id = ?1", params![id]);
-            let _ = conn.execute("DELETE FROM tracks WHERE num_id = ?1", params![id]);
+        if !missing.is_empty() {
+            if let Ok(mut conn) = self.conn.lock() {
+                if let Ok(tx) = conn.transaction() {
+                    if let (Ok(mut d_liked), Ok(mut d_pt), Ok(mut d_lrc), Ok(mut d_track)) = (
+                        tx.prepare_cached("DELETE FROM liked_songs WHERE num_id = ?1"),
+                        tx.prepare_cached("DELETE FROM playlist_tracks WHERE num_id = ?1"),
+                        tx.prepare_cached("DELETE FROM lyrics_cache WHERE num_id = ?1"),
+                        tx.prepare_cached("DELETE FROM tracks WHERE num_id = ?1"),
+                    ) {
+                        for &id in &missing {
+                            let _ = d_liked.execute(params![id]);
+                            let _ = d_pt.execute(params![id]);
+                            let _ = d_lrc.execute(params![id]);
+                            let _ = d_track.execute(params![id]);
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
         }
         missing.len()
     }
@@ -2048,6 +3980,7 @@ impl Database {
                              SELECT playlist_id, position, num_id, added_at FROM vault_db.playlist_tracks;",
                         );
                         let _ = conn.execute("DETACH DATABASE vault_db", []);
+                        Self::backfill_track_search_columns(&conn);
                         merged_from_snapshot = true;
                     }
                 }
@@ -2139,31 +4072,39 @@ impl Database {
     // Library Aggregation Endpoints (`/album/sublist`, `/artist/sublist`, etc.)
     // ------------------------------------------------------------------------
 
+    fn has_non_ascii_cased_char(s: &str) -> bool {
+        s.chars().any(|c| {
+            !c.is_ascii()
+                && (c.to_lowercase().ne(std::iter::once(c))
+                    || c.to_uppercase().ne(std::iter::once(c)))
+        })
+    }
+
     /// Returns all local library tracks ordered by album, disc, track_no, title.
     pub fn list_local_tracks(&self) -> Vec<Value> {
-        let ids: Vec<i64> = {
-            let Ok(conn) = self.conn.lock() else {
-                return vec![];
-            };
-            let mut stmt = match conn.prepare(
-                "SELECT num_id FROM tracks
-                 WHERE storage_tier = 'local'
-                 ORDER BY album_json, disc_no, track_no, name",
-            ) {
-                Ok(s) => s,
-                Err(_) => return vec![],
-            };
-            let collected: Vec<i64> = stmt
-                .query_map([], |r| r.get(0))
-                .ok()
-                .map(|rows| rows.filter_map(Result::ok).collect())
-                .unwrap_or_default();
-            collected
+        let Some(conn) = self.read_pool.get() else {
+            return vec![];
         };
-
-        ids.into_iter()
-            .filter_map(|id| self.get_track_json(id))
-            .collect()
+        let mut stmt = match conn.prepare_cached(
+            "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                    source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count
+             FROM tracks
+             WHERE storage_tier = 'local'
+             ORDER BY album_json, disc_no, track_no, name",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let mut cache = TrackJsonCache::new();
+        let mut out = Vec::new();
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(v) = cache.row_to_track_json(r) {
+                    out.push(v);
+                }
+            }
+        }
+        out
     }
 
     pub fn save_album(&self, album_id: &str, album_json: &Value, save: bool) {
@@ -2192,32 +4133,32 @@ impl Database {
         if trimmed.is_empty() {
             return false;
         }
-        let Ok(conn) = self.conn.lock() else {
+        let Some(conn) = self.read_pool.get() else {
             return false;
         };
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM saved_albums WHERE album_id = ?1",
-                params![trimmed],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        count > 0
+        conn.prepare_cached("SELECT 1 FROM saved_albums WHERE album_id = ?1 LIMIT 1")
+            .ok()
+            .and_then(|mut s| s.query_row(params![trimmed], |_| Ok(true)).optional().ok())
+            .flatten()
+            .unwrap_or(false)
     }
 
     /// Aggregates all owned/saved tracks (`local`, `library`, `liked_songs`, `playlist_tracks`) and explicitly `saved_albums` into unique albums.
     pub fn list_library_albums(&self) -> Vec<Value> {
-        let Ok(conn) = self.conn.lock() else { return vec![] };
-        let mut stmt = match conn.prepare(
-            "SELECT num_id, album_json, artists_json
-             FROM tracks
-             WHERE storage_tier = 'local'
-                OR num_id IN (SELECT num_id FROM liked_songs)
-                OR num_id IN (
-                    SELECT pt.num_id FROM playlist_tracks pt
-                    JOIN playlists p ON p.id = pt.playlist_id
-                    WHERE p.owner = 'me'
-                )",
+        let Some(conn) = self.read_pool.get() else { return vec![] };
+        let mut stmt = match conn.prepare_cached(
+            "SELECT t.search_album, t.album_pic, t.album_json, t.artists_json
+             FROM tracks t
+             WHERE t.num_id IN (
+                 SELECT num_id FROM tracks WHERE storage_tier = 'local'
+                 UNION
+                 SELECT num_id FROM liked_songs
+                 UNION
+                 SELECT pt.num_id FROM playlist_tracks pt
+                 JOIN playlists p ON p.id = pt.playlist_id
+                 WHERE p.owner = 'me'
+             )
+             ORDER BY t.num_id ASC",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -2232,80 +4173,123 @@ impl Database {
             track_count: usize,
         }
 
-        let mut map: HashMap<String, AlbumAgg> = HashMap::new();
+        let mut map: HashMap<String, AlbumAgg> = HashMap::with_capacity(256);
+        // Low-cardinality cache for first artist (typically tens of unique artist combinations)
+        let mut ar_first_cache: HashMap<String, (String, Option<Value>)> =
+            HashMap::with_capacity(64);
+        let mut key_buf = String::with_capacity(96);
 
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        });
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let search_album: String = r.get(0).unwrap_or_default();
+                let album_pic: String = r.get(1).unwrap_or_default();
+                let ar_str: String = match r.get(3) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
 
-        if let Ok(iter) = rows {
-            for row in iter.filter_map(Result::ok) {
-                let (_, al_str, ar_str) = row;
-                let al_val: Value = serde_json::from_str(&al_str).unwrap_or(Value::Null);
-                let ar_val: Value = serde_json::from_str(&ar_str).unwrap_or(Value::Null);
+                let (artist_name, artist_id_opt) = match ar_first_cache.get(&ar_str) {
+                    Some(v) => v,
+                    None => {
+                        let parsed = serde_json::from_str::<Vec<FastArtist>>(&ar_str)
+                            .ok()
+                            .and_then(|mut arr| {
+                                if arr.is_empty() {
+                                    None
+                                } else {
+                                    Some(arr.swap_remove(0))
+                                }
+                            });
+                        let a_name = parsed
+                            .as_ref()
+                            .and_then(|a| a.name.as_deref())
+                            .unwrap_or("Unknown Artist")
+                            .trim()
+                            .to_string();
+                        let a_id = parsed.and_then(|a| a.id);
+                        ar_first_cache.entry(ar_str).or_insert((a_name, a_id))
+                    }
+                };
 
-                let al_name = al_val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Single")
-                    .trim()
-                    .to_string();
-
-                let first_artist = ar_val
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "name": "Unknown Artist" }));
-
-                let artist_name = first_artist
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown Artist")
-                    .trim()
-                    .to_string();
-
-                let album_id = al_val.get("id").cloned().unwrap_or_else(
-                    || json!(format!("local:album:{}::{}", al_name, artist_name)),
-                );
-
-                let artist_id = first_artist
-                    .get("id")
-                    .cloned()
-                    .unwrap_or_else(|| json!(format!("local:artist:{}", artist_name)));
-
-                let pic_url = al_val
-                    .get("picUrl")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.contains("126.net") && !s.is_empty())
-                    .unwrap_or(BLANK_COVER_URL)
-                    .to_string();
-
-                let key = format!("{}::{}", al_name, artist_name);
-                map.entry(key)
-                    .and_modify(|agg| {
+                // Fast path: when search_album is populated and the album key already exists,
+                // skip reading & parsing `album_json` completely!
+                if !search_album.is_empty() {
+                    key_buf.clear();
+                    key_buf.push_str(&search_album);
+                    key_buf.push_str("::");
+                    key_buf.push_str(artist_name);
+                    if let Some(agg) = map.get_mut(&key_buf) {
                         agg.track_count += 1;
-                        if agg.pic_url == BLANK_COVER_URL && pic_url != BLANK_COVER_URL {
-                            agg.pic_url = pic_url.clone();
+                        if agg.pic_url == BLANK_COVER_URL
+                            && !album_pic.is_empty()
+                            && !album_pic.contains("126.net")
+                        {
+                            agg.pic_url = album_pic;
                         }
-                    })
-                    .or_insert(AlbumAgg {
-                        id: album_id,
-                        name: al_name,
-                        pic_url,
-                        artist_id,
-                        artist_name,
-                        track_count: 1,
-                    });
+                        continue;
+                    }
+                }
+
+                let al_str: String = r.get(2).unwrap_or_default();
+                let al_parsed = serde_json::from_str::<FastAlbum>(&al_str).ok();
+                let al_name = if !search_album.is_empty() {
+                    search_album
+                } else {
+                    al_parsed
+                        .as_ref()
+                        .and_then(|a| a.name.as_deref())
+                        .unwrap_or("Single")
+                        .trim()
+                        .to_string()
+                };
+                let pic_url = if !album_pic.is_empty() && !album_pic.contains("126.net") {
+                    album_pic
+                } else {
+                    al_parsed
+                        .as_ref()
+                        .and_then(|a| a.pic_url.as_deref())
+                        .filter(|s| !s.contains("126.net") && !s.is_empty())
+                        .unwrap_or(BLANK_COVER_URL)
+                        .to_string()
+                };
+
+                key_buf.clear();
+                key_buf.push_str(&al_name);
+                key_buf.push_str("::");
+                key_buf.push_str(artist_name);
+
+                if let Some(agg) = map.get_mut(&key_buf) {
+                    agg.track_count += 1;
+                    if agg.pic_url == BLANK_COVER_URL && pic_url != BLANK_COVER_URL {
+                        agg.pic_url = pic_url;
+                    }
+                } else {
+                    let album_id = al_parsed
+                        .and_then(|a| a.id)
+                        .unwrap_or_else(|| {
+                            Value::String(format!("local:album:{}::{}", al_name, artist_name))
+                        });
+                    let artist_id = artist_id_opt
+                        .clone()
+                        .unwrap_or_else(|| Value::String(format!("local:artist:{}", artist_name)));
+                    map.insert(
+                        key_buf.clone(),
+                        AlbumAgg {
+                            id: album_id,
+                            name: al_name,
+                            pic_url,
+                            artist_id,
+                            artist_name: artist_name.clone(),
+                            track_count: 1,
+                        },
+                    );
+                }
             }
         }
 
         // Merge explicitly saved albums (`saved_albums`)
         if let Ok(mut saved_stmt) =
-            conn.prepare("SELECT album_id, album_json FROM saved_albums ORDER BY added_at DESC")
+            conn.prepare_cached("SELECT album_id, album_json FROM saved_albums ORDER BY added_at DESC")
         {
             if let Ok(saved_rows) = saved_stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -2354,51 +4338,52 @@ impl Database {
             }
         }
 
-        let mut list: Vec<Value> = map
-            .into_values()
-            .map(|a| {
-                json!({
-                    "id": a.id,
-                    "name": a.name,
-                    "picUrl": a.pic_url,
-                    "size": a.track_count,
-                    "type": "Album",
-                    "releaseYear": "",
-                    "publishTime": 0,
-                    "artist": {
-                        "id": a.artist_id,
-                        "name": a.artist_name
-                    },
-                    "artists": [{
-                        "id": a.artist_id,
-                        "name": a.artist_name
-                    }]
-                })
-            })
-            .collect();
-
-        list.sort_by(|a, b| {
-            let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            na.cmp(nb)
+        let mut aggs: Vec<AlbumAgg> = map.into_values().collect();
+        aggs.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.artist_name.cmp(&b.artist_name))
         });
 
-        list
+        aggs.into_iter()
+            .map(|a| {
+                let artist_obj = Value::Object(Map::from_iter([
+                    ("id".to_string(), a.artist_id),
+                    ("name".to_string(), Value::String(a.artist_name)),
+                ]));
+                let obj = Map::from_iter([
+                    ("artist".to_string(), artist_obj.clone()),
+                    ("artists".to_string(), Value::Array(vec![artist_obj])),
+                    ("id".to_string(), a.id),
+                    ("name".to_string(), Value::String(a.name)),
+                    ("picUrl".to_string(), Value::String(a.pic_url)),
+                    ("publishTime".to_string(), Value::from(0)),
+                    ("releaseYear".to_string(), Value::String(String::new())),
+                    ("size".to_string(), Value::from(a.track_count)),
+                    ("type".to_string(), Value::String("Album".to_string())),
+                ]);
+                Value::Object(obj)
+            })
+            .collect()
     }
 
     /// Aggregates all owned/saved tracks (`local`, `library`, `liked_songs`, `playlist_tracks`) into unique artists.
     pub fn list_library_artists(&self) -> Vec<Value> {
-        let Ok(conn) = self.conn.lock() else { return vec![] };
-        let mut stmt = match conn.prepare(
-            "SELECT num_id, artists_json, album_json
-             FROM tracks
-             WHERE storage_tier = 'local'
-                OR num_id IN (SELECT num_id FROM liked_songs)
-                OR num_id IN (
-                    SELECT pt.num_id FROM playlist_tracks pt
-                    JOIN playlists p ON p.id = pt.playlist_id
-                    WHERE p.owner = 'me'
-                )",
+        let Some(conn) = self.read_pool.get() else { return vec![] };
+        let mut stmt = match conn.prepare_cached(
+            "SELECT t.artists_json, t.search_album, t.album_pic,
+                    CASE WHEN t.search_album = '' THEN t.album_json ELSE '' END
+             FROM tracks t
+             WHERE t.num_id IN (
+                 SELECT num_id FROM tracks WHERE storage_tier = 'local'
+                 UNION
+                 SELECT num_id FROM liked_songs
+                 UNION
+                 SELECT pt.num_id FROM playlist_tracks pt
+                 JOIN playlists p ON p.id = pt.playlist_id
+                 WHERE p.owner = 'me'
+             )
+             ORDER BY t.num_id ASC",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -2412,55 +4397,69 @@ impl Database {
             albums: HashSet<String>,
         }
 
-        let mut map: HashMap<String, ArtistAgg> = HashMap::new();
+        let mut map: HashMap<String, ArtistAgg> = HashMap::with_capacity(128);
+        // Cache parsed artists_json -> Vec<(name, id)> so repeated artist combinations parse only once
+        let mut ar_parse_cache: HashMap<String, Vec<(String, Value)>> = HashMap::with_capacity(128);
 
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        });
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let ar_str: String = match r.get(0) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let search_album: String = r.get(1).unwrap_or_default();
+                let album_pic: String = r.get(2).unwrap_or_default();
+                let fallback_al_json: String = r.get(3).unwrap_or_default();
 
-        if let Ok(iter) = rows {
-            for row in iter.filter_map(Result::ok) {
-                let (_, ar_str, al_str) = row;
-                let ar_val: Value = serde_json::from_str(&ar_str).unwrap_or(Value::Null);
-                let al_val: Value = serde_json::from_str(&al_str).unwrap_or(Value::Null);
+                let (al_name, al_pic) = if !search_album.is_empty() {
+                    let pic = if album_pic.is_empty() || album_pic.contains("126.net") {
+                        BLANK_COVER_URL.to_string()
+                    } else {
+                        album_pic
+                    };
+                    (search_album, pic)
+                } else {
+                    let al_parsed = serde_json::from_str::<FastAlbum>(&fallback_al_json).ok();
+                    let name = al_parsed
+                        .as_ref()
+                        .and_then(|a| a.name.as_deref())
+                        .unwrap_or("Single")
+                        .trim()
+                        .to_string();
+                    let pic = al_parsed
+                        .and_then(|a| a.pic_url)
+                        .filter(|s| !s.contains("126.net") && !s.is_empty())
+                        .unwrap_or_else(|| BLANK_COVER_URL.to_string());
+                    (name, pic)
+                };
 
-                let al_name = al_val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Single")
-                    .trim()
-                    .to_string();
-
-                let al_pic = al_val
-                    .get("picUrl")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.contains("126.net") && !s.is_empty())
-                    .unwrap_or(BLANK_COVER_URL)
-                    .to_string();
-
-                if let Some(arr) = ar_val.as_array() {
-                    for item in arr {
-                        let a_name = item
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Unknown Artist")
-                            .trim()
-                            .to_string();
-                        if a_name.is_empty() {
-                            continue;
+                if !ar_parse_cache.contains_key(&ar_str) {
+                    let mut parsed_list = Vec::new();
+                    if let Ok(arr) = serde_json::from_str::<Vec<FastArtist>>(&ar_str) {
+                        for item in arr {
+                            let a_name = item
+                                .name
+                                .as_deref()
+                                .unwrap_or("Unknown Artist")
+                                .trim()
+                                .to_string();
+                            if a_name.is_empty() {
+                                continue;
+                            }
+                            let a_id = item
+                                .id
+                                .unwrap_or_else(|| json!(format!("local:artist:{}", a_name)));
+                            parsed_list.push((a_name, a_id));
                         }
-                        let a_id = item
-                            .get("id")
-                            .cloned()
-                            .unwrap_or_else(|| json!(format!("local:artist:{}", a_name)));
+                    }
+                    ar_parse_cache.insert(ar_str.clone(), parsed_list);
+                }
 
+                if let Some(parsed_artists) = ar_parse_cache.get(&ar_str) {
+                    for (a_name, a_id) in parsed_artists {
                         let entry = map.entry(a_name.clone()).or_insert_with(|| ArtistAgg {
-                            id: a_id,
-                            name: a_name,
+                            id: a_id.clone(),
+                            name: a_name.clone(),
                             pic_url: al_pic.clone(),
                             track_count: 0,
                             albums: HashSet::new(),
@@ -2475,42 +4474,124 @@ impl Database {
             }
         }
 
-        let mut list: Vec<Value> = map
-            .into_values()
+        let mut aggs: Vec<ArtistAgg> = map.into_values().collect();
+        aggs.sort_by(|a, b| a.name.cmp(&b.name));
+
+        aggs.into_iter()
             .map(|a| {
-                json!({
-                    "id": a.id,
-                    "name": a.name,
-                    "picUrl": a.pic_url,
-                    "img1v1Url": a.pic_url,
-                    "musicSize": a.track_count,
-                    "albumSize": a.albums.len()
-                })
+                let obj = Map::from_iter([
+                    ("albumSize".to_string(), Value::from(a.albums.len())),
+                    ("id".to_string(), a.id),
+                    ("img1v1Url".to_string(), Value::String(a.pic_url.clone())),
+                    ("musicSize".to_string(), Value::from(a.track_count)),
+                    ("name".to_string(), Value::String(a.name)),
+                    ("picUrl".to_string(), Value::String(a.pic_url)),
+                ]);
+                Value::Object(obj)
             })
-            .collect();
-
-        list.sort_by(|a, b| {
-            let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            na.cmp(nb)
-        });
-
-        list
+            .collect()
     }
 
     /// Search local tracks, albums, and artists matching `keywords`.
+    /// Uses FTS5 trigram index for >=3-char queries and indexed SQL pre-filtering for 1-2 char queries.
     pub fn search_local(&self, keywords: &str) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
         let kw = keywords.trim().to_lowercase();
         if kw.is_empty() {
             return (vec![], vec![], vec![]);
         }
 
-        let all_local = self.list_local_tracks();
-        let mut matched_songs = Vec::new();
+        let candidates: Vec<Value> = {
+            let Some(conn) = self.read_pool.get() else {
+                return (vec![], vec![], vec![]);
+            };
+            let char_len = kw.chars().count();
+            let non_ascii_cased = Self::has_non_ascii_cased_char(&kw);
+
+            if char_len >= 3 && !non_ascii_cased {
+                let fts_query = format!("\"{}\"", kw.replace('"', "\"\""));
+                // CROSS JOIN forces SQLite to drive from FTS5 index first (1 FTS lookup + PK point lookups)
+                let mut stmt = match conn.prepare_cached(
+                    "SELECT t.num_id, t.raw_id, t.name, t.artists_json, t.album_json, t.duration_ms,
+                            t.source_type, t.source_url, t.storage_tier, t.audio_path, t.track_no, t.disc_no, t.play_count
+                     FROM tracks_fts f
+                     CROSS JOIN tracks t ON t.num_id = f.rowid
+                     WHERE tracks_fts MATCH ?1 AND t.storage_tier = 'local'
+                     ORDER BY t.album_json, t.disc_no, t.track_no, t.name",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return (vec![], vec![], vec![]),
+                };
+                let mut cache = TrackJsonCache::new();
+                let mut out = Vec::new();
+                if let Ok(mut rows) = stmt.query(params![fts_query]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = cache.row_to_track_json(r) {
+                            out.push(v);
+                        }
+                    }
+                }
+                out
+            } else if !non_ascii_cased {
+                let mut stmt = match conn.prepare_cached(
+                    "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                            source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count
+                     FROM tracks
+                     WHERE storage_tier = 'local'
+                       AND (instr(lower(name), ?1) > 0
+                            OR instr(lower(search_artists), ?1) > 0
+                            OR instr(lower(search_album), ?1) > 0)
+                     ORDER BY +album_json, disc_no, track_no, name",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return (vec![], vec![], vec![]),
+                };
+                let mut cache = TrackJsonCache::new();
+                let mut out = Vec::new();
+                if let Ok(mut rows) = stmt.query(params![kw]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = cache.row_to_track_json(r) {
+                            out.push(v);
+                        }
+                    }
+                }
+                out
+            } else {
+                // Rare non-ASCII cased scripts (e.g. accented Latin / Cyrillic): filter on lightweight text columns first
+                let mut stmt = match conn.prepare_cached(
+                    "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                            source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count,
+                            search_artists, search_album
+                     FROM tracks
+                     WHERE storage_tier = 'local'
+                     ORDER BY album_json, disc_no, track_no, name",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return (vec![], vec![], vec![]),
+                };
+                stmt.query_map([], |r| {
+                    let name: String = r.get(2)?;
+                    let sa: String = r.get(13)?;
+                    let sal: String = r.get(14)?;
+                    if name.to_lowercase().contains(&kw)
+                        || sa.to_lowercase().contains(&kw)
+                        || sal.to_lowercase().contains(&kw)
+                    {
+                        Ok(Some(row_to_track_json(r)?))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).flatten().collect())
+                .unwrap_or_default()
+            }
+        };
+
+        let mut matched_songs = Vec::with_capacity(candidates.len());
         let mut matched_albums_map: HashMap<String, Value> = HashMap::new();
         let mut matched_artists_map: HashMap<String, Value> = HashMap::new();
 
-        for song in all_local {
+        for song in candidates {
             let title = song
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -2587,11 +4668,63 @@ impl Database {
     /// Retrieve local songs and aggregated albums for a local artist name.
     pub fn get_local_artist_songs_and_albums(&self, artist_name: &str) -> (Vec<Value>, Vec<Value>) {
         let name_lower = artist_name.trim().to_lowercase();
-        let all_local = self.list_local_tracks();
-        let mut songs = Vec::new();
+        if name_lower.is_empty() {
+            return (vec![], vec![]);
+        }
+
+        let candidates: Vec<Value> = {
+            let Some(conn) = self.read_pool.get() else {
+                return (vec![], vec![]);
+            };
+            let char_len = name_lower.chars().count();
+            let non_ascii_cased = Self::has_non_ascii_cased_char(&name_lower);
+            if char_len >= 3 && !non_ascii_cased {
+                let fts_query = format!("artists:\"{}\"", name_lower.replace('"', "\"\""));
+                let mut stmt = match conn.prepare_cached(
+                    "SELECT t.num_id, t.raw_id, t.name, t.artists_json, t.album_json, t.duration_ms,
+                            t.source_type, t.source_url, t.storage_tier, t.audio_path, t.track_no, t.disc_no, t.play_count
+                     FROM tracks_fts f
+                     CROSS JOIN tracks t ON t.num_id = f.rowid
+                     WHERE tracks_fts MATCH ?1 AND t.storage_tier = 'local'
+                     ORDER BY t.album_json, t.disc_no, t.track_no, t.name",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return (vec![], vec![]),
+                };
+                let mut cache = TrackJsonCache::new();
+                let mut out = Vec::new();
+                if let Ok(mut rows) = stmt.query(params![fts_query]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = cache.row_to_track_json(r) {
+                            out.push(v);
+                        }
+                    }
+                }
+                out
+            } else if !non_ascii_cased {
+                let mut stmt = match conn.prepare_cached(
+                    "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                            source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count
+                     FROM tracks
+                     WHERE storage_tier = 'local' AND instr(lower(search_artists), ?1) > 0
+                     ORDER BY album_json, disc_no, track_no, name",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return (vec![], vec![]),
+                };
+                stmt.query_map(params![name_lower], row_to_track_json)
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+                    .unwrap_or_default()
+            } else {
+                self.list_local_tracks()
+            }
+        };
+
+        let mut songs = Vec::with_capacity(candidates.len());
         let mut albums_map: HashMap<String, Value> = HashMap::new();
 
-        for s in all_local {
+        for s in candidates {
             let matches_artist = s
                 .get("ar")
                 .and_then(|v| v.as_array())
@@ -2637,14 +4770,41 @@ impl Database {
         album_name: &str,
         artist_name: Option<&str>,
     ) -> Option<(Value, Vec<Value>)> {
-        let al_lower = album_name.trim().to_lowercase();
+        let al_trimmed = album_name.trim();
+        let al_lower = al_trimmed.to_lowercase();
         let ar_lower = artist_name.map(|s| s.trim().to_lowercase());
 
-        let all_local = self.list_local_tracks();
-        let mut songs = Vec::new();
+        let candidates: Vec<Value> = {
+            let conn = self.read_pool.get()?;
+            if !Self::has_non_ascii_cased_char(al_trimmed) {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                                source_type, source_url, storage_tier, audio_path, track_no, disc_no, play_count
+                         FROM tracks
+                         WHERE storage_tier = 'local' AND search_album COLLATE NOCASE = ?1
+                         ORDER BY +album_json, disc_no, track_no, name",
+                    )
+                    .ok()?;
+                let mut cache = TrackJsonCache::new();
+                let mut out = Vec::new();
+                if let Ok(mut rows) = stmt.query(params![al_trimmed]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = cache.row_to_track_json(r) {
+                            out.push(v);
+                        }
+                    }
+                }
+                out
+            } else {
+                self.list_local_tracks()
+            }
+        };
+
+        let mut songs = Vec::with_capacity(candidates.len());
         let mut found_album_meta = None;
 
-        for s in all_local {
+        for s in candidates {
             let cur_al_name = s
                 .get("al")
                 .and_then(|a| a.get("name"))
@@ -2716,9 +4876,45 @@ mod tests {
         assert_eq!(yt_id, to_num_id("yt:dQw4w9WgXcQ"));
     }
 
+    struct TempTestDb {
+        db: Database,
+        dir: PathBuf,
+    }
+
+    impl TempTestDb {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "oto-db-ut-{}-{}-{}-{}",
+                tag,
+                std::process::id(),
+                now_ms(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let db = Database::init_at(dir.clone()).expect("init temp test db");
+            Self { db, dir }
+        }
+    }
+
+    impl std::ops::Deref for TempTestDb {
+        type Target = Database;
+        fn deref(&self) -> &Self::Target {
+            &self.db
+        }
+    }
+
+    impl Drop for TempTestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn test_string_ids_preserved_in_upsert_and_json() {
-        let db = Database::init().expect("db init");
+        let db = TempTestDb::new("string_ids");
         let track = TrackInput {
             id: "yt:test_string_ids".into(),
             name: "String ID Song".into(),
@@ -2766,7 +4962,7 @@ mod tests {
 
     #[test]
     fn test_two_tier_storage_promotion_and_demotion() {
-        let db = Database::init().expect("db init");
+        let db = TempTestDb::new("two_tier");
         let num_id = db
             .upsert_track(&TrackInput {
                 id: "yt:test_tier_song".into(),
@@ -2790,7 +4986,7 @@ mod tests {
         let _ = db.like_track(num_id, false);
         assert!(!db.should_be_in_library_tier(num_id));
 
-        let tmp = std::env::temp_dir().join("oto_tier_test.m4a");
+        let tmp = db.dir.join("oto_tier_test.m4a");
         std::fs::write(&tmp, vec![0u8; 2048]).expect("write dummy audio");
         let cached_path = db
             .attach_audio_file(num_id, &tmp, Some(180_000), false)
@@ -2812,7 +5008,7 @@ mod tests {
 
     #[test]
     fn test_saved_albums_persisted_and_listed() {
-        let db = Database::init().expect("db init");
+        let db = TempTestDb::new("saved_albums");
         let test_id = "ytm:MPREb_UNIT_TEST_GNX";
         let album_obj = json!({
             "id": test_id,
@@ -2835,7 +5031,7 @@ mod tests {
 
     #[test]
     fn test_family_playlist_and_web_play_isolation() {
-        let db = Database::init().expect("db init");
+        let db = TempTestDb::new("family_isolation");
         let fam_pid = db
             .create_playlist_with_owner("UnitTest Family Playlist", "Mom/Aunt", "", "family")
             .expect("create family playlist");
@@ -2887,7 +5083,7 @@ mod tests {
 
     #[test]
     fn test_playlist_rename_and_play_history_ordering() {
-        let db = Database::init().expect("db init");
+        let db = TempTestDb::new("playlist_order");
         let pid_a = db
             .create_playlist("UnitTest Order A", "", "")
             .expect("create A");
@@ -2920,5 +5116,205 @@ mod tests {
         // Cleanup
         let _ = db.delete_playlist(pid_a);
         let _ = db.delete_playlist(pid_b);
+    }
+
+    #[test]
+    fn test_playlist_meta_tags_pinned_and_preview_summary() {
+        let db = TempTestDb::new("playlist_meta");
+        let pid = db
+            .create_playlist(
+                "UnitTest Deep Work · 专注心流纯器乐 Set",
+                "Nujabes 与游戏原声陪伴深度专注",
+                "",
+            )
+            .expect("create playlist");
+
+        let t1 = db
+            .upsert_track(&TrackInput {
+                id: "unittest-rack-track-1".into(),
+                name: "Feather".into(),
+                dt: 175_000,
+                artists: vec![ArtistItem {
+                    id: json!("local:artist:Nujabes"),
+                    name: "Nujabes".into(),
+                }],
+                album: Some(AlbumItem {
+                    id: json!("local:album:ModalSoul"),
+                    name: "Modal Soul".into(),
+                    pic_url: "https://example.com/cover1.jpg".into(),
+                }),
+                source_url: None,
+                source_type: Some("yt".into()),
+                track_no: None,
+                disc_no: None,
+                audio_path: None,
+                storage_tier: None,
+                file_size: None,
+            })
+            .expect("upsert t1");
+        let t2 = db
+            .upsert_track(&TrackInput {
+                id: "unittest-rack-track-2".into(),
+                name: "Aruarian Dance".into(),
+                dt: 250_000,
+                artists: vec![
+                    ArtistItem {
+                        id: json!("local:artist:nujabes"),
+                        name: "nujabes".into(),
+                    },
+                    ArtistItem {
+                        id: json!("local:artist:Uyama"),
+                        name: "Uyama Hiroto".into(),
+                    },
+                ],
+                album: Some(AlbumItem {
+                    id: json!("local:album:Samurai"),
+                    name: "Departure".into(),
+                    pic_url: "https://example.com/cover2.jpg".into(),
+                }),
+                source_url: None,
+                source_type: Some("yt".into()),
+                track_no: None,
+                disc_no: None,
+                audio_path: None,
+                storage_tier: None,
+                file_size: None,
+            })
+            .expect("upsert t2");
+
+        let _ = db.add_tracks_to_playlist_ordered(pid, &[t1, t2]);
+
+        // Verify inferred tags, deduplicated artists, non-blank cover, and search index
+        let lists = db.list_playlists();
+        let entry = lists
+            .iter()
+            .find(|p| p.get("id").and_then(|v| v.as_i64()) == Some(pid))
+            .expect("playlist in list");
+        assert_eq!(entry.get("pinned").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            entry.get("coverImgUrl").and_then(|v| v.as_str()),
+            Some("https://example.com/cover1.jpg")
+        );
+        let inferred: Vec<&str> = entry
+            .get("inferredTags")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert!(inferred.contains(&"FOCUS"));
+        let artists: Vec<&str> = entry
+            .get("previewArtists")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(artists, vec!["Nujabes", "Uyama Hiroto"]);
+        assert_eq!(
+            entry.get("totalDurationMs").and_then(|v| v.as_i64()),
+            Some(425_000)
+        );
+        assert!(entry
+            .get("searchIndex")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("aruarian dance"));
+
+        // Update pinned + custom tags + description
+        db.update_playlist_meta(
+            pid,
+            None,
+            Some("Updated liner notes"),
+            Some(true),
+            Some("coding, night"),
+        )
+        .expect("update meta");
+        let detail = db.get_playlist_detail(pid).expect("detail");
+        assert_eq!(
+            detail.pointer("/playlist/pinned").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            detail.pointer("/playlist/description").and_then(|v| v.as_str()),
+            Some("Updated liner notes")
+        );
+        let custom_tags: Vec<&str> = detail
+            .pointer("/playlist/tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(custom_tags, vec!["CODING", "NIGHT"]);
+
+        // Cleanup
+        let _ = db.delete_playlist(pid);
+        if let Ok(conn) = db.conn.lock() {
+            let _ = conn.execute("DELETE FROM tracks WHERE num_id IN (?1, ?2)", params![t1, t2]);
+        };
+    }
+
+    #[test]
+    fn test_playlist_sort_order_pin_and_reorder() {
+        let db = TempTestDb::new("playlist_reorder");
+        let owner = "unittest_reorder_owner";
+        let p1 = db
+            .create_playlist_with_owner("UT Reorder 1", "", "", owner)
+            .expect("create p1");
+        let p2 = db
+            .create_playlist_with_owner("UT Reorder 2", "", "", owner)
+            .expect("create p2");
+        let p3 = db
+            .create_playlist_with_owner("UT Reorder 3", "", "", owner)
+            .expect("create p3");
+
+        let get_pair = |pid: i64| -> (bool, i64) {
+            let list = db.list_playlists_filtered(Some(owner));
+            let row = list
+                .iter()
+                .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(pid))
+                .expect("playlist found");
+            (
+                row.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+                row.get("sortOrder").and_then(|x| x.as_i64()).unwrap_or(0),
+            )
+        };
+
+        // Newly created playlists get strictly increasing sort_order
+        let (_, s1) = get_pair(p1);
+        let (_, s2) = get_pair(p2);
+        let (_, s3) = get_pair(p3);
+        assert!(s1 < s2 && s2 < s3, "expected s1 < s2 < s3, got {s1}, {s2}, {s3}");
+
+        // Pinning p3 places it ahead of other pinned items; pinning p2 places p2 ahead of p3
+        db.update_playlist_meta(p3, None, None, Some(true), None)
+            .expect("pin p3");
+        db.update_playlist_meta(p2, None, None, Some(true), None)
+            .expect("pin p2");
+        let (pin2, s2_pinned) = get_pair(p2);
+        let (pin3, s3_pinned) = get_pair(p3);
+        assert!(pin2 && pin3);
+        assert!(
+            s2_pinned < s3_pinned,
+            "newly pinned p2 ({s2_pinned}) should slot before p3 ({s3_pinned})"
+        );
+
+        // Cross-section drag reorder: move p1 into pinned slot 1, demote p2 to unpinned slot 3
+        db.reorder_playlists(&[(p1, Some(true)), (p3, Some(true)), (p2, Some(false))])
+            .expect("reorder");
+        assert_eq!(get_pair(p1), (true, 1));
+        assert_eq!(get_pair(p3), (true, 2));
+        assert_eq!(get_pair(p2), (false, 3));
+
+        // Unpinning p3 slots it before existing unpinned p2
+        db.update_playlist_meta(p3, None, None, Some(false), None)
+            .expect("unpin p3");
+        let (pin3_after, s3_after) = get_pair(p3);
+        let (pin2_after, s2_after) = get_pair(p2);
+        assert!(!pin3_after && !pin2_after);
+        assert!(
+            s3_after < s2_after,
+            "unpinned p3 ({s3_after}) should slot before p2 ({s2_after})"
+        );
+
+        // Cleanup
+        let _ = db.delete_playlist(p1);
+        let _ = db.delete_playlist(p2);
+        let _ = db.delete_playlist(p3);
     }
 }

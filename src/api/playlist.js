@@ -52,17 +52,39 @@ export function deletePlaylist(id) {
 }
 
 /**
- * 重命名歌单
+ * 重命名或更新歌单元数据（名称、简介、置顶、场景标签）
  * @param {Object} params
  * @param {number|string} params.id
- * @param {string} params.name
+ * @param {string=} params.name
+ * @param {string=} params.description
+ * @param {boolean=} params.pinned
+ * @param {string=} params.tags
  */
-export function renamePlaylist(params) {
+export function updatePlaylistMeta(params) {
   const p = { ...params, timestamp: new Date().getTime() };
   return request({
     url: '/playlist/update',
     method: 'post',
     params: p,
+  });
+}
+
+export function renamePlaylist(params) {
+  return updatePlaylistMeta(params);
+}
+
+/**
+ * 批量保存固定歌单排序（可选同步置顶状态）
+ * @param {Array<{id: number|string, pinned?: boolean}>} items
+ */
+export function reorderPlaylists(items) {
+  return request({
+    url: '/playlist/reorder',
+    method: 'post',
+    params: {
+      items,
+      timestamp: new Date().getTime(),
+    },
   });
 }
 

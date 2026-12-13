@@ -10,9 +10,31 @@ let nextHowlId = 1;
 let listenersInitialized = false;
 let sharedWebAudio = null;
 let webAudioUnlocked = false;
+let isSwitchingWebSrc = false;
 
 function isSameInstance(a, b) {
   return Boolean(a && b && a._id === b._id);
+}
+
+function sameAudioSrc(audioEl, targetSrc) {
+  if (!audioEl || !audioEl.src || !targetSrc) return false;
+  try {
+    return (
+      new URL(audioEl.src, window.location.href).href ===
+      new URL(targetSrc, window.location.href).href
+    );
+  } catch {
+    return audioEl.src.endsWith(targetSrc);
+  }
+}
+
+function isActiveLoadedWebAudio(el) {
+  return Boolean(
+    activeInstance &&
+      !isTauriEnv() &&
+      activeInstance._loaded &&
+      sameAudioSrc(el, activeInstance._src)
+  );
 }
 
 function getSharedWebAudio() {
@@ -37,24 +59,115 @@ function getSharedWebAudio() {
       );
     }
 
+    el.addEventListener('loadedmetadata', () => {
+      if (!isActiveLoadedWebAudio(el)) return;
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        activeInstance._duration = el.duration;
+      }
+      if (
+        typeof activeInstance._pendingSeek === 'number' &&
+        Number.isFinite(activeInstance._pendingSeek) &&
+        activeInstance._pendingSeek > 0
+      ) {
+        const target = activeInstance._pendingSeek;
+        activeInstance._pendingSeek = null;
+        try {
+          el.currentTime =
+            activeInstance._duration > 0
+              ? Math.min(target, Math.max(0, activeInstance._duration - 0.5))
+              : target;
+          activeInstance._position = el.currentTime;
+        } catch {}
+      }
+      activeInstance._emit('load', activeInstance._duration);
+    });
+
+    el.addEventListener('durationchange', () => {
+      if (!isActiveLoadedWebAudio(el)) return;
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        activeInstance._duration = el.duration;
+        activeInstance._emit('load', activeInstance._duration);
+      }
+    });
+
+    el.addEventListener('play', () => {
+      if (!isActiveLoadedWebAudio(el) || el.muted) return;
+      webAudioUnlocked = true;
+      const wasPlaying = activeInstance._playing;
+      activeInstance._playing = true;
+      if (!wasPlaying || activeInstance._pendingPlayEmit) {
+        activeInstance._pendingPlayEmit = false;
+        activeInstance._emit('play');
+      }
+    });
+
+    el.addEventListener('playing', () => {
+      if (!isActiveLoadedWebAudio(el) || el.muted) return;
+      webAudioUnlocked = true;
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        activeInstance._duration = el.duration;
+      }
+      if (Number.isFinite(el.currentTime)) {
+        activeInstance._position = el.currentTime;
+      }
+      const wasPlaying = activeInstance._playing;
+      activeInstance._playing = true;
+      if (!wasPlaying || activeInstance._pendingPlayEmit) {
+        activeInstance._pendingPlayEmit = false;
+        activeInstance._emit('play');
+      }
+      activeInstance._emit('load', activeInstance._duration);
+    });
+
+    el.addEventListener('pause', () => {
+      if (!isActiveLoadedWebAudio(el) || el.muted || isSwitchingWebSrc) {
+        return;
+      }
+      // Ignore stale pause events if playback has already resumed synchronously,
+      // or the natural pause emitted right before `ended`.
+      if (!el.paused || el.ended) return;
+      if (Number.isFinite(el.currentTime)) {
+        activeInstance._position = el.currentTime;
+      }
+      const wasPlaying = activeInstance._playing;
+      activeInstance._playing = false;
+      activeInstance._pendingPlayEmit = false;
+      if (wasPlaying) {
+        activeInstance._emit('pause');
+      }
+    });
+
     el.addEventListener('timeupdate', () => {
-      if (!activeInstance || isTauriEnv()) return;
+      if (!isActiveLoadedWebAudio(el)) return;
       if (Number.isFinite(el.currentTime)) {
         activeInstance._position = el.currentTime;
       }
     });
 
     el.addEventListener('ended', () => {
-      if (!activeInstance || isTauriEnv()) return;
+      if (!isActiveLoadedWebAudio(el)) return;
       activeInstance._playing = false;
+      activeInstance._pendingPlayEmit = false;
       activeInstance._emit('end');
     });
 
     el.addEventListener('error', () => {
-      if (!activeInstance || isTauriEnv() || !activeInstance._src) return;
+      if (!isActiveLoadedWebAudio(el) || !activeInstance._src || isSwitchingWebSrc) {
+        return;
+      }
+      const code = el.error?.code || 0;
+      // MEDIA_ERR_ABORTED (1): user/source swap aborted loading — not a fatal error
+      if (code === 1) return;
       activeInstance._playing = false;
-      const errMsg = el.error?.message || `MediaError code ${el.error?.code || 0}`;
-      activeInstance._emit('playerror', 0, errMsg);
+      activeInstance._pendingPlayEmit = false;
+      const errMsg = el.error?.message || `MediaError code ${code}`;
+      // MEDIA_ERR_NETWORK (2): common when iOS wakes from sleep / switches Wi-Fi.
+      // Keep the current track armed instead of skipping through the whole queue.
+      if (code === 2) {
+        activeInstance._emit('playblocked', code, errMsg);
+        return;
+      }
+      activeInstance._emit('playerror', code, errMsg);
     });
 
     sharedWebAudio = el;
@@ -62,28 +175,41 @@ function getSharedWebAudio() {
     // Unlock audio element on first user interaction for iOS Safari async yt-dlp resolution
     const unlockHandler = () => {
       if (webAudioUnlocked || !sharedWebAudio) return;
-      webAudioUnlocked = true;
+      // If a track is already playing, audio is already unlocked.
+      if (!sharedWebAudio.paused && !sharedWebAudio.muted) {
+        webAudioUnlocked = true;
+        window.removeEventListener('touchstart', unlockHandler, true);
+        window.removeEventListener('pointerdown', unlockHandler, true);
+        window.removeEventListener('click', unlockHandler, true);
+        return;
+      }
+      if (!sharedWebAudio.src) return;
       try {
         sharedWebAudio.muted = true;
         const p = sharedWebAudio.play();
         if (p && typeof p.then === 'function') {
           p.then(() => {
+            webAudioUnlocked = true;
             if (!activeInstance || !activeInstance._playing) {
               sharedWebAudio.pause();
             }
             sharedWebAudio.muted = false;
+            window.removeEventListener('touchstart', unlockHandler, true);
+            window.removeEventListener('pointerdown', unlockHandler, true);
+            window.removeEventListener('click', unlockHandler, true);
           }).catch(() => {
             sharedWebAudio.muted = false;
           });
         } else {
+          webAudioUnlocked = true;
           sharedWebAudio.muted = false;
+          window.removeEventListener('touchstart', unlockHandler, true);
+          window.removeEventListener('pointerdown', unlockHandler, true);
+          window.removeEventListener('click', unlockHandler, true);
         }
       } catch {
         sharedWebAudio.muted = false;
       }
-      window.removeEventListener('touchstart', unlockHandler, true);
-      window.removeEventListener('pointerdown', unlockHandler, true);
-      window.removeEventListener('click', unlockHandler, true);
     };
 
     window.addEventListener('touchstart', unlockHandler, true);
@@ -149,16 +275,21 @@ export class Howl {
     this._src = Array.isArray(options.src) ? options.src[0] : options.src;
     this._playing = false;
     this._position = 0;
+    this._duration = 0;
+    this._pendingSeek = null;
+    this._pendingPlayEmit = false;
     this._volume = typeof options.volume === 'number' ? options.volume : 1;
     this._loaded = false;
     this._fadeTimer = null;
     this._handlers = {
       end: [],
+      load: [],
       play: [],
       pause: [],
       fade: [],
       playerror: [],
       loaderror: [],
+      playblocked: [],
     };
     this._sounds = [];
 
@@ -216,39 +347,79 @@ export class Howl {
     if (!isTauriEnv()) {
       const audio = getSharedWebAudio();
       if (!audio) return;
+      this._pendingPlayEmit = true;
       try {
         audio.muted = false;
         audio.volume = this._volume;
       } catch {}
-      const sameSrc = Boolean(audio.src && audio.src.endsWith(this._src));
-      if (!sameSrc) {
-        audio.src = this._src;
+      const sameSrc = sameAudioSrc(audio, this._src);
+      const needsReload =
+        Boolean(audio.error) ||
+        audio.networkState === 3; // HTMLMediaElement.NETWORK_NO_SOURCE
+      if (!sameSrc || needsReload) {
         if (this._position > 0) {
-          try {
-            audio.currentTime = this._position;
-          } catch {}
+          this._pendingSeek = this._position;
+        }
+        try {
+          isSwitchingWebSrc = true;
+          audio.src = this._src;
+          if (needsReload && sameSrc) {
+            audio.load();
+          }
+          if (this._position > 0 && audio.readyState >= 1) {
+            try {
+              audio.currentTime = this._position;
+              this._pendingSeek = null;
+            } catch {}
+          }
+        } finally {
+          isSwitchingWebSrc = false;
         }
       } else if (isFirstLoad) {
         try {
           audio.currentTime = this._position > 0 ? this._position : 0;
+          this._pendingSeek = null;
         } catch {
-          audio.src = this._src;
+          if (this._position > 0) {
+            this._pendingSeek = this._position;
+          }
+          try {
+            isSwitchingWebSrc = true;
+            audio.src = this._src;
+          } finally {
+            isSwitchingWebSrc = false;
+          }
         }
       }
       const p = audio.play();
       if (p && typeof p.then === 'function') {
         p.then(() => {
           if (!isSameInstance(activeInstance, this)) return;
-          this._playing = true;
-          this._emit('play');
+          webAudioUnlocked = true;
+          if (!audio.paused) {
+            this._playing = true;
+          }
+          if (this._pendingPlayEmit) {
+            this._pendingPlayEmit = false;
+            this._emit('play');
+          }
         }).catch(err => {
           if (!isSameInstance(activeInstance, this)) return;
+          this._pendingPlayEmit = false;
           if (err?.name === 'AbortError') return;
           this._playing = false;
+          if (err?.name === 'NotAllowedError') {
+            // iOS audio session interruption / autoplay policy: keep <audio> armed
+            // so lock-screen / Control Center or next tap can resume immediately.
+            console.warn('[webAudio] play blocked by browser policy:', err);
+            this._emit('playblocked', 0, err?.message || 'NotAllowedError');
+            return;
+          }
           console.error('[webAudio] play failed:', err);
           this._emit('loaderror', 0, err?.message || String(err));
         });
-      } else {
+      } else if (this._pendingPlayEmit) {
+        this._pendingPlayEmit = false;
         this._emit('play');
       }
       return;
@@ -279,6 +450,7 @@ export class Howl {
   pause() {
     this._clearFadeTimer();
     this._playing = false;
+    this._pendingPlayEmit = false;
     if (!isTauriEnv()) {
       sharedWebAudio?.pause();
       this._emit('pause');
@@ -291,6 +463,8 @@ export class Howl {
   stop() {
     this._clearFadeTimer();
     this._playing = false;
+    this._pendingPlayEmit = false;
+    this._pendingSeek = null;
     this._position = 0;
     if (!isTauriEnv()) {
       if (sharedWebAudio) {
@@ -307,6 +481,8 @@ export class Howl {
   unload(keepWebAudioActive = false) {
     this._clearFadeTimer();
     this._playing = false;
+    this._pendingPlayEmit = false;
+    this._pendingSeek = null;
     this._loaded = false;
     if (!isTauriEnv()) {
       if (sharedWebAudio && !keepWebAudioActive) {
@@ -318,7 +494,35 @@ export class Howl {
   }
 
   playing() {
+    if (
+      !isTauriEnv() &&
+      isSameInstance(activeInstance, this) &&
+      sharedWebAudio
+    ) {
+      if (!this._loaded || !sameAudioSrc(sharedWebAudio, this._src)) {
+        return this._playing;
+      }
+      const actuallyPlaying = !sharedWebAudio.paused && !sharedWebAudio.ended;
+      this._playing = actuallyPlaying;
+      return actuallyPlaying;
+    }
     return this._playing;
+  }
+
+  duration() {
+    if (
+      !isTauriEnv() &&
+      isSameInstance(activeInstance, this) &&
+      sharedWebAudio &&
+      this._loaded &&
+      sameAudioSrc(sharedWebAudio, this._src) &&
+      Number.isFinite(sharedWebAudio.duration) &&
+      sharedWebAudio.duration > 0
+    ) {
+      this._duration = sharedWebAudio.duration;
+      return sharedWebAudio.duration;
+    }
+    return this._duration || 0;
   }
 
   volume(vol) {
@@ -362,11 +566,23 @@ export class Howl {
         if (audio) {
           if (!this._loaded && this._src) {
             this._loaded = true;
-            audio.src = this._src;
+            try {
+              isSwitchingWebSrc = true;
+              audio.src = this._src;
+            } finally {
+              isSwitchingWebSrc = false;
+            }
           }
-          try {
-            audio.currentTime = this._position;
-          } catch {}
+          if (audio.readyState >= 1) {
+            try {
+              audio.currentTime = this._position;
+              this._pendingSeek = null;
+            } catch {
+              this._pendingSeek = this._position;
+            }
+          } else {
+            this._pendingSeek = this._position;
+          }
         }
         return this;
       }
@@ -385,8 +601,16 @@ export class Howl {
       }
       return this;
     }
-    if (!isTauriEnv() && sharedWebAudio && this._loaded && Number.isFinite(sharedWebAudio.currentTime)) {
-      this._position = sharedWebAudio.currentTime;
+    if (!isTauriEnv() && sharedWebAudio && this._loaded) {
+      if (
+        typeof this._pendingSeek === 'number' &&
+        sharedWebAudio.readyState < 1
+      ) {
+        return this._pendingSeek;
+      }
+      if (Number.isFinite(sharedWebAudio.currentTime)) {
+        this._position = sharedWebAudio.currentTime;
+      }
     }
     return this._position;
   }

@@ -3,7 +3,10 @@ import state from './state';
 import mutations from './mutations';
 import actions from './actions';
 import getters from './getters';
-import Player from '@/utils/Player';
+import Player, {
+  NON_PERSISTED_PLAYER_KEYS,
+  IPC_RELEVANT_PLAYER_KEYS,
+} from '@/utils/Player';
 // vuex 自定义插件
 import saveToLocalStorage from './plugins/localStorage';
 import { getSendSettingsPlugin } from './plugins/sendSettings';
@@ -42,10 +45,19 @@ if ([undefined, null].includes(store.state.settings.lang)) {
 let player = new Player();
 player = new Proxy(player, {
   set(target, prop, val) {
+    const prev = target[prop];
     target[prop] = val;
-    if (prop === '_howler' || prop === '_progress') return true;
-    target.saveSelfToLocalStorage();
-    target.sendSelfToIpcMain();
+    if (prop === '_howler' || prop === '_progress' || prop === '_persistence') {
+      return true;
+    }
+    if (!NON_PERSISTED_PLAYER_KEYS.has(prop)) {
+      if (prev !== val || (typeof val === 'object' && val !== null)) {
+        target.scheduleSaveToLocalStorage();
+      }
+    }
+    if (IPC_RELEVANT_PLAYER_KEYS.has(prop) && prev !== val) {
+      target.scheduleSendSelfToIpcMain();
+    }
     return true;
   },
 });

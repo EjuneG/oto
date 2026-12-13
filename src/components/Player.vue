@@ -346,20 +346,7 @@ export default {
       this.player.mute();
     },
     setupMediaControls() {
-      if ('mediaSession' in navigator) {
-        navigator.mediaSession.setActionHandler('play', () =>
-          this.player.play()
-        );
-        navigator.mediaSession.setActionHandler('pause', () =>
-          this.player.pause()
-        );
-        navigator.mediaSession.setActionHandler('previoustrack', () =>
-          this.playPrevTrack()
-        );
-        navigator.mediaSession.setActionHandler('nexttrack', () =>
-          this.playNextTrack()
-        );
-      }
+      this.player._initMediaSession();
     },
     handleKeydown(event) {
       if (event.repeat) return;

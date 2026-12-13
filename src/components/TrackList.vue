@@ -1,5 +1,5 @@
 <template>
-  <div class="track-list">
+  <div ref="listRoot" class="track-list">
     <ContextMenu ref="menu" @close-menu="closeMenu">
       <template v-if="hasSelection">
         <div class="item-info">
@@ -33,7 +33,7 @@
       <template v-else>
         <div v-show="type !== 'cloudDisk'" class="item-info">
           <img
-            :src="resizeImage(rightClickedTrackComputed.al?.picUrl, 224)"
+            :src="resizeImage(rightClickedTrackComputed.al?.picUrl, 96)"
             loading="lazy"
             @error="handleCoverError"
           />
@@ -107,27 +107,30 @@
     </ContextMenu>
 
     <div
+      ref="itemsContainer"
       :class="{ 'track-list-grid': type === 'tracklist' }"
-      :style="type === 'tracklist' ? { '--track-cols': columnNumber } : undefined"
+      :style="itemsContainerStyle"
     >
       <TrackListItem
-        v-for="(track, index) in visibleTracks"
-        :key="itemKey === 'id' ? track.id : `${track.id}${index}`"
-        :track-prop="track"
-        :track-no="index + 1"
+        v-for="entry in visibleEntries"
+        :key="
+          itemKey === 'id' ? entry.track.id : `${entry.track.id}${entry.index}`
+        "
+        :track-prop="entry.track"
+        :track-no="entry.index + 1"
         :column-number="columnNumber"
         :highlight-playing-track="highlightPlayingTrack"
-        :is-playing="isTrackPlaying(track)"
-        :selected="selectedSet.has(index)"
+        :is-playing="isTrackPlaying(entry.track)"
+        :selected="selectedSet.has(entry.index)"
         :type="type"
         :album-object="albumObject"
         :right-clicked-track-id="rightClickedTrack.id"
         @play-this-list="playThisList"
         @like-a-track="likeATrack"
-        @open-menu="openMenu($event, track, index)"
-        @dblclick="playThisList(track.id || track.songId)"
-        @click="handleClick($event, index)"
-        @click.right="openMenu($event, track, index)"
+        @open-menu="openMenu($event, entry.track, entry.index)"
+        @dblclick="playThisList(entry.track.id || entry.track.songId)"
+        @click="handleClick($event, entry.index)"
+        @click.right="openMenu($event, entry.track, entry.index)"
       />
     </div>
 
@@ -166,17 +169,25 @@ import TrackListItem from '@/components/TrackListItem.vue';
 import ContextMenu from '@/components/ContextMenu.vue';
 import { locale } from '@/locale';
 
-// 渐进挂载：一千首歌一次性 v-for 出来会产生一个几百毫秒的长任务，
-// 主线程被占住，页面在数据到达后仍然一片空白直到全部挂完。
-// 先挂够一屏，剩下的按帧补齐——首帧几乎立刻可见，补齐过程中滚动依然跟手。
-const FIRST_BATCH_SIZE = 30;
-const BATCH_SIZE = 80;
+// 窗口虚拟滚动参数：列表超过阈值后只挂载视口内及上下缓冲区的行，
+// 无论歌单 2,000 首还是 10,000 首，常驻 DOM 节点都保持恒定几十行。
+const VIRTUAL_THRESHOLD = 40;
+const OVERSCAN_ROWS = 8;
+const INITIAL_WINDOW_ROWS = 28;
+
+function defaultRowHeightForType(type) {
+  if (type === 'album') return 60;
+  return 64;
+}
 
 export default {
   name: 'TrackList',
   components: {
     TrackListItem,
     ContextMenu,
+  },
+  inject: {
+    getMainRef: { default: null },
   },
   props: {
     tracks: {
@@ -238,8 +249,10 @@ export default {
       selectedIndexes: [],
       lastClickedIndex: -1,
       listStyles: {},
-      renderedCount: 0,
-      rafId: null,
+      startIndex: 0,
+      endIndex: 0,
+      rowHeight: defaultRowHeightForType(this.type),
+      scrollRafId: null,
     };
   },
   computed: {
@@ -249,10 +262,45 @@ export default {
     playingTrackId() {
       return this.player.currentTrack?.id ?? 0;
     },
+    isVirtual() {
+      return (
+        this.tracks.length > VIRTUAL_THRESHOLD &&
+        !(this.type === 'tracklist' && this.columnNumber > 1)
+      );
+    },
+    topSpacerPx() {
+      if (!this.isVirtual) return 0;
+      return this.startIndex * this.rowHeight;
+    },
+    bottomSpacerPx() {
+      if (!this.isVirtual) return 0;
+      return Math.max(0, (this.tracks.length - this.endIndex) * this.rowHeight);
+    },
+    itemsContainerStyle() {
+      const style = {};
+      if (this.type === 'tracklist') {
+        style['--track-cols'] = this.columnNumber;
+      }
+      if (this.isVirtual) {
+        style.paddingTop = `${this.topSpacerPx}px`;
+        style.paddingBottom = `${this.bottomSpacerPx}px`;
+      }
+      return style;
+    },
+    visibleEntries() {
+      const total = this.tracks.length;
+      const start = this.isVirtual ? Math.max(0, Math.min(this.startIndex, total)) : 0;
+      const end = this.isVirtual
+        ? Math.max(start, Math.min(this.endIndex, total))
+        : total;
+      const entries = new Array(end - start);
+      for (let i = start; i < end; i++) {
+        entries[i - start] = { track: this.tracks[i], index: i };
+      }
+      return entries;
+    },
     visibleTracks() {
-      return this.renderedCount >= this.tracks.length
-        ? this.tracks
-        : this.tracks.slice(0, this.renderedCount);
+      return this.visibleEntries.map(e => e.track);
     },
     selectedSet() {
       return new Set(this.selectedIndexes);
@@ -285,26 +333,57 @@ export default {
     tracks: {
       immediate: true,
       handler(tracks) {
-        const total = tracks.length;
-        // 列表缩短（搜索过滤、删除歌曲）时不必重新分批，直接跟上即可
-        if (total <= this.renderedCount) {
-          this.renderedCount = total;
-          this.stopProgressiveRender();
+        const total = Array.isArray(tracks) ? tracks.length : 0;
+        if (this.selectedIndexes.length > 0) {
+          const valid = this.selectedIndexes.filter(i => i >= 0 && i < total);
+          if (valid.length !== this.selectedIndexes.length) {
+            this.selectedIndexes = valid;
+          }
+        }
+        if (total <= VIRTUAL_THRESHOLD || (this.type === 'tracklist' && this.columnNumber > 1)) {
+          this.startIndex = 0;
+          this.endIndex = total;
           return;
         }
-        if (this.renderedCount === 0) {
-          this.renderedCount = Math.min(FIRST_BATCH_SIZE, total);
+        if (!this.$refs?.listRoot) {
+          this.startIndex = 0;
+          this.endIndex = Math.min(total, INITIAL_WINDOW_ROWS);
+          return;
         }
-        this.scheduleProgressiveRender();
+        this.updateVisibleRange();
+        this.$nextTick(() => this.measureRowHeight());
       },
+    },
+    type(nextType) {
+      this.rowHeight = defaultRowHeightForType(nextType);
+      this.updateVisibleRange();
+      this.$nextTick(() => this.measureRowHeight());
     },
   },
   created() {
-    document.addEventListener('keydown', this.handleKeydown);
+    this._scrollParent = null;
+    this._resizeObserver = null;
+    this._keydownBound = false;
+    this.bindKeydown();
+  },
+  mounted() {
+    this.attachScrollListeners();
+    this.updateVisibleRange();
+    this.$nextTick(() => this.measureRowHeight());
+  },
+  activated() {
+    this.bindKeydown();
+    this.attachScrollListeners();
+    this.updateVisibleRange();
+    this.$nextTick(() => this.measureRowHeight());
+  },
+  deactivated() {
+    this.unbindKeydown();
+    this.detachScrollListeners();
   },
   beforeUnmount() {
-    document.removeEventListener('keydown', this.handleKeydown);
-    this.stopProgressiveRender();
+    this.unbindKeydown();
+    this.detachScrollListeners();
   },
   methods: {
     ...mapMutations(['updateModal']),
@@ -317,26 +396,183 @@ export default {
       const id = this.type === 'cloudDisk' ? track.simpleSong?.id : track.id;
       return id !== undefined && id === this.playingTrackId;
     },
-    // --- 渐进挂载 ---
-    scheduleProgressiveRender() {
-      if (this.rafId !== null) return;
-      const step = () => {
-        this.rafId = null;
-        if (this.renderedCount >= this.tracks.length) return;
-        this.renderedCount = Math.min(
-          this.renderedCount + BATCH_SIZE,
-          this.tracks.length
-        );
-        if (this.renderedCount < this.tracks.length) {
-          this.rafId = requestAnimationFrame(step);
-        }
-      };
-      this.rafId = requestAnimationFrame(step);
+    // --- 窗口虚拟滚动 ---
+    bindKeydown() {
+      if (this._keydownBound) return;
+      this._keydownBound = true;
+      document.addEventListener('keydown', this.handleKeydown);
     },
-    stopProgressiveRender() {
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
+    unbindKeydown() {
+      if (!this._keydownBound) return;
+      this._keydownBound = false;
+      document.removeEventListener('keydown', this.handleKeydown);
+    },
+    resolveScrollParent() {
+      const rootEl = this.$refs.listRoot || this.$el;
+      const main =
+        typeof this.getMainRef === 'function' ? this.getMainRef() : null;
+      if (main && rootEl && typeof main.contains === 'function' && main.contains(rootEl)) {
+        return main;
+      }
+      if (typeof window === 'undefined' || !rootEl) {
+        return typeof window !== 'undefined' ? window : null;
+      }
+      let cur = rootEl.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const style = window.getComputedStyle(cur);
+        const overflowY = style?.overflowY || style?.overflow || '';
+        if (/(auto|scroll|overlay)/.test(overflowY)) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+      return window;
+    },
+    attachScrollListeners() {
+      const nextParent = this.resolveScrollParent();
+      if (this._scrollParent !== nextParent) {
+        this.detachScrollListeners();
+        this._scrollParent = nextParent;
+        if (this._scrollParent && typeof this._scrollParent.addEventListener === 'function') {
+          this._scrollParent.addEventListener('scroll', this.onScroll, {
+            passive: true,
+          });
+        }
+        if (typeof window !== 'undefined') {
+          window.addEventListener('resize', this.onResize, { passive: true });
+        }
+      }
+      if (
+        !this._resizeObserver &&
+        typeof ResizeObserver !== 'undefined' &&
+        this.$refs.listRoot
+      ) {
+        this._resizeObserver = new ResizeObserver(() => {
+          this.measureRowHeight();
+          this.scheduleRangeUpdate();
+        });
+        this._resizeObserver.observe(this.$refs.listRoot);
+        if (
+          this._scrollParent &&
+          this._scrollParent !== window &&
+          this._scrollParent instanceof Element
+        ) {
+          this._resizeObserver.observe(this._scrollParent);
+        }
+      }
+    },
+    detachScrollListeners() {
+      if (this.scrollRafId !== null) {
+        cancelAnimationFrame(this.scrollRafId);
+        this.scrollRafId = null;
+      }
+      if (
+        this._scrollParent &&
+        typeof this._scrollParent.removeEventListener === 'function'
+      ) {
+        this._scrollParent.removeEventListener('scroll', this.onScroll);
+      }
+      this._scrollParent = null;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', this.onResize);
+      }
+      if (this._resizeObserver) {
+        this._resizeObserver.disconnect();
+        this._resizeObserver = null;
+      }
+    },
+    onScroll() {
+      if (!this.isVirtual) return;
+      this.scheduleRangeUpdate();
+    },
+    onResize() {
+      if (!this.isVirtual) return;
+      this.measureRowHeight();
+      this.scheduleRangeUpdate();
+    },
+    scheduleRangeUpdate() {
+      if (this.scrollRafId !== null) return;
+      this.scrollRafId = requestAnimationFrame(() => {
+        this.scrollRafId = null;
+        this.updateVisibleRange();
+      });
+    },
+    measureRowHeight() {
+      const container = this.$refs.itemsContainer;
+      if (!container) return;
+      const children = container.children;
+      if (!children || children.length === 0) return;
+      const firstRect = children[0].getBoundingClientRect?.();
+      if (!firstRect || firstRect.height < 32 || firstRect.height > 160) return;
+      let measured = 0;
+      if (children.length >= 2) {
+        const secondRect = children[1].getBoundingClientRect?.();
+        if (secondRect && secondRect.top > firstRect.top) {
+          measured = secondRect.top - firstRect.top;
+        }
+      }
+      if (!measured) {
+        measured = firstRect.height + (this.type === 'tracklist' ? 4 : 0);
+      }
+      measured = Math.round(measured);
+      if (measured >= 36 && measured <= 160 && Math.abs(measured - this.rowHeight) >= 1) {
+        this.rowHeight = measured;
+        this.updateVisibleRange();
+      }
+    },
+    updateVisibleRange() {
+      const total = this.tracks.length;
+      if (!this.isVirtual) {
+        if (this.startIndex !== 0) this.startIndex = 0;
+        if (this.endIndex !== total) this.endIndex = total;
+        return;
+      }
+      const scrollParent = this._scrollParent || this.resolveScrollParent();
+      const rootEl = this.$refs.listRoot;
+      let viewportHeight =
+        typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
+      let offsetIntoList = 0;
+
+      if (scrollParent && scrollParent !== window) {
+        if (scrollParent.clientHeight > 0) {
+          viewportHeight = scrollParent.clientHeight;
+        }
+        const listRect = rootEl?.getBoundingClientRect?.();
+        const parentRect = scrollParent.getBoundingClientRect?.();
+        if (
+          listRect &&
+          parentRect &&
+          (listRect.height > 0 || parentRect.height > 0)
+        ) {
+          offsetIntoList = parentRect.top - listRect.top;
+        } else {
+          offsetIntoList = Math.max(
+            0,
+            (scrollParent.scrollTop || 0) - (rootEl?.offsetTop || 0)
+          );
+        }
+      } else if (rootEl) {
+        const listRect = rootEl.getBoundingClientRect?.();
+        if (listRect && listRect.height > 0) {
+          offsetIntoList = -listRect.top;
+        } else if (typeof window !== 'undefined') {
+          offsetIntoList = Math.max(0, (window.scrollY || 0) - (rootEl.offsetTop || 0));
+        }
+      }
+
+      const stride = this.rowHeight || defaultRowHeightForType(this.type);
+      const clampedOffset = Math.max(0, offsetIntoList);
+      const visibleCount = Math.max(1, Math.ceil(viewportHeight / stride));
+      const maxRawStart = Math.max(0, total - visibleCount);
+      const rawStart = Math.min(Math.floor(clampedOffset / stride), maxRawStart);
+      const nextStart = Math.max(0, rawStart - OVERSCAN_ROWS);
+      const nextEnd = Math.min(total, rawStart + visibleCount + OVERSCAN_ROWS);
+
+      if (nextStart !== this.startIndex) {
+        this.startIndex = nextStart;
+      }
+      if (nextEnd !== this.endIndex) {
+        this.endIndex = nextEnd;
       }
     },
     // --- 键盘快捷键 ---
@@ -388,7 +624,7 @@ export default {
             ?.matches ||
             window.innerWidth <= 768);
         if (this.type === 'tracklist' || isTouch) {
-          const track = this.visibleTracks[index];
+          const track = this.tracks[index];
           if (track) {
             this.playThisList(track.id || track.songId);
           }

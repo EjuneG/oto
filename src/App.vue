@@ -32,6 +32,7 @@
     <ModalAddTrackToPlaylist />
     <ModalNewPlaylist />
     <ModalAddFromLink />
+    <ModalAppUpdate />
     <transition name="slide-up">
       <Lyrics v-show="showLyrics" />
     </transition>
@@ -42,6 +43,7 @@
 import ModalAddTrackToPlaylist from './components/ModalAddTrackToPlaylist.vue';
 import ModalNewPlaylist from './components/ModalNewPlaylist.vue';
 import ModalAddFromLink from './components/ModalAddFromLink.vue';
+import ModalAppUpdate from './components/ModalAppUpdate.vue';
 import Scrollbar from './components/Scrollbar.vue';
 import Navbar from './components/Navbar.vue';
 import Player from './components/Player.vue';
@@ -59,6 +61,7 @@ export default {
     ModalAddTrackToPlaylist,
     ModalNewPlaylist,
     ModalAddFromLink,
+    ModalAppUpdate,
     Lyrics,
     Scrollbar,
   },
