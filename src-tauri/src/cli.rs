@@ -1713,6 +1713,7 @@ async fn cmd_vault(args: &[String], json_flag: bool) -> i32 {
     let mut dir_arg: Option<String> = None;
     let mut remote_arg: Option<String> = None;
     let mut cache_first = false;
+    let mut audio_override: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1731,6 +1732,14 @@ async fn cmd_vault(args: &[String], json_flag: bool) -> i32 {
             }
             "--cache" | "-c" => {
                 cache_first = true;
+                i += 1;
+            }
+            "--audio" => {
+                audio_override = Some(true);
+                i += 1;
+            }
+            "--metadata-only" | "--no-audio" => {
+                audio_override = Some(false);
                 i += 1;
             }
             "--json" => {
@@ -1752,6 +1761,9 @@ async fn cmd_vault(args: &[String], json_flag: bool) -> i32 {
     if let Some(ref r) = remote_arg {
         db.set_kv("vault_rclone_remote", r);
     }
+    if let Some(sync_audio) = audio_override {
+        db.set_vault_sync_audio(sync_audio);
+    }
 
     if sub == "status" {
         let st = db.get_vault_status();
@@ -1761,6 +1773,15 @@ async fn cmd_vault(args: &[String], json_flag: bool) -> i32 {
             println!("Oto Cloud Vault Status:");
             println!("  Base Data Dir:  {}", st.get("baseDir").and_then(|v| v.as_str()).unwrap_or("-"));
             println!("  Vault Dir:      {}", st.get("vaultDir").and_then(|v| v.as_str()).unwrap_or("(not configured)"));
+            println!("  Sync Format:    {}", st.get("syncFormat").and_then(|v| v.as_str()).unwrap_or("(empty)"));
+            println!(
+                "  Sync Mode:      {}",
+                if st.get("syncAudio").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "Metadata + offline audio/covers"
+                } else {
+                    "Metadata only (playlists, likes, albums, lyrics)"
+                }
+            );
             println!("  Rclone Remote:  {}", st.get("rcloneRemote").and_then(|v| v.as_str()).unwrap_or("(none)"));
             println!("  Uncached Songs: {} playlist/liked tracks need downloading", st.get("uncachedPlaylistTracks").and_then(|v| v.as_u64()).unwrap_or(0));
         }
@@ -1859,14 +1880,33 @@ async fn cmd_vault(args: &[String], json_flag: bool) -> i32 {
             if json_flag {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             } else {
-                println!(
-                    "OK · Oto Vault synced with '{}' (audio +{} / -{}, covers +{} / -{}).",
-                    vault_dir.display(),
-                    res.get("audioPushed").and_then(|v| v.as_u64()).unwrap_or(0),
-                    res.get("audioPulled").and_then(|v| v.as_u64()).unwrap_or(0),
-                    res.get("coversPushed").and_then(|v| v.as_u64()).unwrap_or(0),
-                    res.get("coversPulled").and_then(|v| v.as_u64()).unwrap_or(0),
-                );
+                let playlists_n = res.get("playlistsSynced").and_then(|v| v.as_u64()).unwrap_or(0);
+                let tracks_n = res.get("tracksSynced").and_then(|v| v.as_u64()).unwrap_or(0);
+                let liked_n = res.get("likedCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                let kb = (res.get("manifestBytes").and_then(|v| v.as_u64()).unwrap_or(0) + 512) / 1024;
+                if res.get("syncAudio").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    println!(
+                        "OK · Oto Vault synced with '{}' ({} playlists · {} tracks · {} liked · {} KB; audio +{} / -{}, covers +{} / -{}).",
+                        vault_dir.display(),
+                        playlists_n,
+                        tracks_n,
+                        liked_n,
+                        kb,
+                        res.get("audioPushed").and_then(|v| v.as_u64()).unwrap_or(0),
+                        res.get("audioPulled").and_then(|v| v.as_u64()).unwrap_or(0),
+                        res.get("coversPushed").and_then(|v| v.as_u64()).unwrap_or(0),
+                        res.get("coversPulled").and_then(|v| v.as_u64()).unwrap_or(0),
+                    );
+                } else {
+                    println!(
+                        "OK · Oto Vault synced metadata with '{}' ({} playlists · {} tracks · {} liked · {} KB).",
+                        vault_dir.display(),
+                        playlists_n,
+                        tracks_n,
+                        liked_n,
+                        kb,
+                    );
+                }
             }
             0
         }

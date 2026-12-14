@@ -5,13 +5,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LIKED_PLAYLIST_ID: i64 = 1;
+pub const LIKED_PLAYLIST_SYNC_UID: &str = "liked-songs";
+pub const VAULT_SYNC_MANIFEST_FILE: &str = "vault_sync_v2.json";
 pub const DEFAULT_CACHE_LIMIT_MB: u64 = 2048;
 pub const BLANK_COVER_URL: &str = "/img/cover-blank.svg";
 const READ_POOL_SIZE: usize = 4;
+const TOMBSTONE_RETENTION_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
+static SYNC_UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct ReadConnPool {
     conns: Mutex<Vec<Connection>>,
@@ -563,6 +569,213 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn generate_sync_uid() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SYNC_UID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let mixed = splitmix64(nanos ^ (pid.rotate_left(21)) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    format!("pl-{:016x}", mixed)
+}
+
+fn deterministic_legacy_sync_uid(name: &str, owner: &str, created_at: i64) -> String {
+    let key = format!("legacy::{}::{}::{}", owner.trim(), created_at, name.trim());
+    format!("pl-legacy-{:016x}", fnv1a_64(key.as_bytes()))
+}
+
+fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let fname = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "vault".to_string());
+    let tmp = dest.with_file_name(format!(".{}.tmp.{}.{}", fname, std::process::id(), now_ms()));
+    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        if fs::rename(&tmp, dest).is_ok() {
+            return Ok(());
+        }
+    }
+    // Windows cannot rename over an existing file; some FUSE mounts may also reject cross-state rename.
+    let copy_res = fs::copy(&tmp, dest).map(|_| ()).map_err(|e| e.to_string());
+    let _ = fs::remove_file(&tmp);
+    copy_res
+}
+
+fn tombstone_ts(conn: &Connection, entity_type: &str, entity_key: &str) -> i64 {
+    conn.query_row(
+        "SELECT deleted_at FROM sync_tombstones WHERE entity_type = ?1 AND entity_key = ?2",
+        params![entity_type, entity_key],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+fn record_tombstone(conn: &Connection, entity_type: &str, entity_key: &str, deleted_at: i64) {
+    let _ = conn.execute(
+        "INSERT INTO sync_tombstones (entity_type, entity_key, deleted_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(entity_type, entity_key)
+         DO UPDATE SET deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at)",
+        params![entity_type, entity_key, deleted_at],
+    );
+}
+
+fn clear_tombstone(conn: &Connection, entity_type: &str, entity_key: &str) {
+    let _ = conn.execute(
+        "DELETE FROM sync_tombstones WHERE entity_type = ?1 AND entity_key = ?2",
+        params![entity_type, entity_key],
+    );
+}
+
+fn playlist_sync_uid_conn(conn: &Connection, pid: i64) -> Option<String> {
+    if pid == LIKED_PLAYLIST_ID {
+        return Some(LIKED_PLAYLIST_SYNC_UID.to_string());
+    }
+    conn.query_row(
+        "SELECT sync_uid FROM playlists WHERE id = ?1",
+        params![pid],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncManifest {
+    schema_version: u32,
+    updated_at_ms: i64,
+    #[serde(default)]
+    tracks: Vec<VaultSyncTrack>,
+    #[serde(default)]
+    playlists: Vec<VaultSyncPlaylist>,
+    #[serde(default)]
+    liked_songs: Vec<VaultSyncLikedSong>,
+    #[serde(default)]
+    saved_albums: Vec<VaultSyncSavedAlbum>,
+    #[serde(default)]
+    lyrics: Vec<VaultSyncLyric>,
+    #[serde(default)]
+    lyrics_translations: Vec<VaultSyncLyricTranslation>,
+    #[serde(default)]
+    tombstones: Vec<VaultSyncTombstone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncTrack {
+    num_id: i64,
+    raw_id: String,
+    name: String,
+    artists_json: String,
+    album_json: String,
+    duration_ms: i64,
+    source_type: String,
+    source_url: Option<String>,
+    track_no: i64,
+    disc_no: String,
+    play_count: i64,
+    last_played_at: i64,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncPlaylist {
+    sync_uid: String,
+    name: String,
+    description: String,
+    cover_url: String,
+    source_url: Option<String>,
+    owner: String,
+    pinned: i64,
+    sort_order: i64,
+    tags: String,
+    created_at: i64,
+    updated_at: i64,
+    last_played_at: i64,
+    #[serde(default)]
+    tracks: Vec<VaultSyncPlaylistTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncPlaylistTrack {
+    num_id: i64,
+    position: i64,
+    added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncLikedSong {
+    num_id: i64,
+    added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncSavedAlbum {
+    album_id: String,
+    album_json: String,
+    added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncLyric {
+    num_id: i64,
+    lrc: String,
+    tlyric: String,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncLyricTranslation {
+    num_id: i64,
+    target_lang: String,
+    source_hash: String,
+    tlyric: String,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultSyncTombstone {
+    entity_type: String,
+    entity_key: String,
+    deleted_at: i64,
+}
+
 /// Deterministically synchronize files in both directions between `local_dir` and `vault_dir`.
 fn sync_directory_pair(local_dir: &Path, vault_dir: &Path) -> (usize, usize) {
     let mut pushed = 0usize;
@@ -755,6 +968,15 @@ impl Database {
                  updated_at INTEGER NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS lyrics_translations (
+                 num_id INTEGER NOT NULL,
+                 target_lang TEXT NOT NULL,
+                 source_hash TEXT NOT NULL,
+                 tlyric TEXT NOT NULL DEFAULT '',
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (num_id, target_lang)
+             );
+
              CREATE TABLE IF NOT EXISTS kv_store (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -775,6 +997,13 @@ impl Database {
                  album_id TEXT PRIMARY KEY,
                  album_json TEXT NOT NULL,
                  added_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS sync_tombstones (
+                 entity_type TEXT NOT NULL,
+                 entity_key TEXT NOT NULL,
+                 deleted_at INTEGER NOT NULL,
+                 PRIMARY KEY (entity_type, entity_key)
              );",
         )
         .map_err(|e| e.to_string())?;
@@ -836,6 +1065,10 @@ impl Database {
             "ALTER TABLE playlists ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE playlists ADD COLUMN sync_uid TEXT NOT NULL DEFAULT ''",
+            [],
+        );
 
         // Secondary / covering / partial indexes for O(log N) lookups & zero-filesort reads
         conn.execute_batch(Self::CREATE_TRACKS_SECONDARY_INDEXES_SQL)
@@ -855,7 +1088,9 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_web_liked_songs_added_at
                  ON web_liked_songs(added_at DESC, num_id);
              CREATE INDEX IF NOT EXISTS idx_playlists_owner_order
-                 ON playlists(owner, last_played_at DESC, updated_at DESC, id DESC);",
+                 ON playlists(owner, last_played_at DESC, updated_at DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_playlists_sync_uid
+                 ON playlists(sync_uid);",
         )
         .map_err(|e| e.to_string())?;
 
@@ -931,11 +1166,53 @@ impl Database {
         // Ensure canonical Playlist #1 ("我喜欢的音乐") exists
         let now = now_ms();
         conn.execute(
-            "INSERT OR IGNORE INTO playlists (id, name, description, cover_url, created_at, updated_at)
-             VALUES (?1, '我喜欢的音乐', 'Liked Songs', '/img/cover-blank.svg', ?2, ?2)",
-            params![LIKED_PLAYLIST_ID, now],
+            "INSERT OR IGNORE INTO playlists (id, name, description, cover_url, sync_uid, created_at, updated_at)
+             VALUES (?1, '我喜欢的音乐', 'Liked Songs', '/img/cover-blank.svg', ?2, ?3, ?3)",
+            params![LIKED_PLAYLIST_ID, LIKED_PLAYLIST_SYNC_UID, now],
         )
         .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "UPDATE playlists SET sync_uid = ?1 WHERE id = ?2 AND sync_uid != ?1",
+            params![LIKED_PLAYLIST_SYNC_UID, LIKED_PLAYLIST_ID],
+        );
+
+        // Backfill deterministic sync_uid for any legacy playlists that lack one so dual-boot
+        // migrations match pre-existing playlists without creating duplicates.
+        let missing_uids: Vec<(i64, String, String, i64)> = conn
+            .prepare(
+                "SELECT id, name, COALESCE(owner, 'me'), created_at
+                 FROM playlists
+                 WHERE id != 1 AND (sync_uid IS NULL OR sync_uid = '')",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        if !missing_uids.is_empty() {
+            let mut used_uids: HashSet<String> = conn
+                .prepare("SELECT sync_uid FROM playlists WHERE sync_uid != ''")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            for (pid, name, owner, created_at) in missing_uids {
+                let mut uid = deterministic_legacy_sync_uid(&name, &owner, created_at);
+                if !used_uids.insert(uid.clone()) {
+                    uid = format!("{}-{}", uid, pid);
+                    used_uids.insert(uid.clone());
+                }
+                let _ = conn.execute(
+                    "UPDATE playlists SET sync_uid = ?1 WHERE id = ?2",
+                    params![uid, pid],
+                );
+            }
+        }
 
         // One-time legacy cover & path migration (avoid full-table scans on every cold start)
         let legacy_cleaned: bool = conn
@@ -1927,9 +2204,10 @@ impl Database {
         }
         if let Some(saved) = self.get_kv("vault_dir") {
             let t = saved.trim();
-            if !t.is_empty() {
-                return Some(PathBuf::from(t));
+            if t.is_empty() {
+                return None;
             }
+            return Some(PathBuf::from(t));
         }
         // Auto-probe common Google Drive for Desktop & local Vault locations
         let mut candidates = Vec::new();
@@ -1942,6 +2220,7 @@ impl Database {
             }
         }
         if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join("CloudBridge").join("OtoVault"));
             candidates.push(home.join("OtoVault"));
             candidates.push(home.join("Google Drive").join("My Drive").join("OtoVault"));
             candidates.push(home.join("GoogleDrive").join("OtoVault"));
@@ -2223,22 +2502,56 @@ impl Database {
 
     pub fn like_track(&self, num_id: i64, like: bool) -> Result<(), String> {
         let now = now_ms();
+        let num_key = num_id.to_string();
+        let pt_key = format!("{}::{}", LIKED_PLAYLIST_SYNC_UID, num_id);
         {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             if like {
+                let prev_tomb = tombstone_ts(&tx, "liked_song", &num_key)
+                    .max(tombstone_ts(&tx, "playlist_track", &pt_key));
+                let ts = now.max(prev_tomb.saturating_add(1));
+                clear_tombstone(&tx, "liked_song", &num_key);
+                clear_tombstone(&tx, "playlist_track", &pt_key);
                 tx.execute(
                     "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
-                    params![num_id, now],
+                    params![num_id, ts],
                 )
                 .map_err(|e| e.to_string())?;
                 tx.execute(
                     "INSERT OR REPLACE INTO playlist_tracks (playlist_id, num_id, position, added_at)
                      VALUES (?1, ?2, 0, ?3)",
-                    params![LIKED_PLAYLIST_ID, num_id, now],
+                    params![LIKED_PLAYLIST_ID, num_id, ts],
                 )
                 .map_err(|e| e.to_string())?;
+                let _ = tx.execute(
+                    "UPDATE playlists SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+                    params![ts, LIKED_PLAYLIST_ID],
+                );
             } else {
+                let prev_liked: i64 = tx
+                    .query_row(
+                        "SELECT added_at FROM liked_songs WHERE num_id = ?1",
+                        params![num_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let prev_pt: i64 = tx
+                    .query_row(
+                        "SELECT added_at FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
+                        params![LIKED_PLAYLIST_ID, num_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let ts = now.max(prev_liked.max(prev_pt).saturating_add(1));
+                record_tombstone(&tx, "liked_song", &num_key, ts);
+                record_tombstone(&tx, "playlist_track", &pt_key, ts);
                 tx.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![num_id])
                     .map_err(|e| e.to_string())?;
                 tx.execute(
@@ -2246,11 +2559,11 @@ impl Database {
                     params![LIKED_PLAYLIST_ID, num_id],
                 )
                 .map_err(|e| e.to_string())?;
+                let _ = tx.execute(
+                    "UPDATE playlists SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+                    params![ts, LIKED_PLAYLIST_ID],
+                );
             }
-            let _ = tx.execute(
-                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-                params![now, LIKED_PLAYLIST_ID],
-            );
             tx.commit().map_err(|e| e.to_string())?;
         }
         self.sync_track_tier(num_id);
@@ -2396,10 +2709,11 @@ impl Database {
                 |r| r.get(0),
             )
             .unwrap_or(1);
+        let sync_uid = generate_sync_uid();
         conn.execute(
-            "INSERT INTO playlists (name, description, cover_url, owner, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![name, description, final_cover, clean_owner, next_sort_order, now],
+            "INSERT INTO playlists (name, description, cover_url, owner, sort_order, sync_uid, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![name, description, final_cover, clean_owner, next_sort_order, sync_uid, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
@@ -2413,7 +2727,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let updated = conn
             .execute(
-                "UPDATE playlists SET owner = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE playlists SET owner = ?1, updated_at = MAX(updated_at + 1, ?2) WHERE id = ?3",
                 params![clean_owner, now_ms(), pid],
             )
             .map_err(|e| e.to_string())?;
@@ -2494,7 +2808,7 @@ impl Database {
 
         conn.execute(
             "UPDATE playlists
-             SET name = ?1, description = ?2, pinned = ?3, tags = ?4, sort_order = ?5, updated_at = ?6
+             SET name = ?1, description = ?2, pinned = ?3, tags = ?4, sort_order = ?5, updated_at = MAX(updated_at + 1, ?6)
              WHERE id = ?7",
             params![
                 next_name,
@@ -2511,6 +2825,7 @@ impl Database {
     }
 
     pub fn reorder_playlists(&self, entries: &[(i64, Option<bool>)]) -> Result<(), String> {
+        let now = now_ms();
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut rank: i64 = 1;
@@ -2520,14 +2835,14 @@ impl Database {
             }
             if let Some(is_pinned) = pinned_opt {
                 tx.execute(
-                    "UPDATE playlists SET sort_order = ?1, pinned = ?2 WHERE id = ?3",
-                    params![rank, if is_pinned { 1i64 } else { 0i64 }, pid],
+                    "UPDATE playlists SET sort_order = ?1, pinned = ?2, updated_at = MAX(updated_at, ?3) WHERE id = ?4",
+                    params![rank, if is_pinned { 1i64 } else { 0i64 }, now, pid],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
                 tx.execute(
-                    "UPDATE playlists SET sort_order = ?1 WHERE id = ?2",
-                    params![rank, pid],
+                    "UPDATE playlists SET sort_order = ?1, updated_at = MAX(updated_at, ?2) WHERE id = ?3",
+                    params![rank, now, pid],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2708,6 +3023,21 @@ impl Database {
                     .collect();
                 collected
             };
+            let pl_meta: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT sync_uid, updated_at FROM playlists WHERE id = ?1",
+                    params![pid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some((sync_uid, prev_updated)) = pl_meta {
+                if !sync_uid.trim().is_empty() {
+                    let del_ts = now_ms().max(prev_updated.saturating_add(1));
+                    record_tombstone(&tx, "playlist", &sync_uid, del_ts);
+                }
+            }
             tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![pid])
                 .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM playlists WHERE id = ?1", params![pid])
@@ -2726,11 +3056,25 @@ impl Database {
         let (inserted, needs_tier_sync) = {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let sync_uid = playlist_sync_uid_conn(&tx, pid);
+            let mut ts = now;
+            if let Some(ref uid) = sync_uid {
+                let pt_key = format!("{}::{}", uid, num_id);
+                let prev_tomb = tombstone_ts(&tx, "playlist_track", &pt_key);
+                ts = ts.max(prev_tomb.saturating_add(1));
+                clear_tombstone(&tx, "playlist_track", &pt_key);
+            }
+            if pid == LIKED_PLAYLIST_ID {
+                let num_key = num_id.to_string();
+                let prev_tomb = tombstone_ts(&tx, "liked_song", &num_key);
+                ts = ts.max(prev_tomb.saturating_add(1));
+                clear_tombstone(&tx, "liked_song", &num_key);
+            }
             let changed = tx
                 .execute(
                     "INSERT OR IGNORE INTO playlist_tracks (playlist_id, num_id, position, added_at)
                      VALUES (?1, ?2, 0, ?3)",
-                    params![pid, num_id, now],
+                    params![pid, num_id, ts],
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
@@ -2739,12 +3083,12 @@ impl Database {
             if pid == LIKED_PLAYLIST_ID {
                 let _ = tx.execute(
                     "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
-                    params![num_id, now],
+                    params![num_id, ts],
                 );
             }
             let _ = tx.execute(
-                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-                params![now, pid],
+                "UPDATE playlists SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+                params![ts, pid],
             );
             let is_cache: bool = tx
                 .query_row(
@@ -2781,6 +3125,8 @@ impl Database {
                 )
                 .unwrap_or(-1);
 
+            let sync_uid = playlist_sync_uid_conn(&tx, pid);
+            let mut max_ts = now;
             let mut inserted_ids = Vec::with_capacity(num_ids.len());
             {
                 let mut ins_pt = tx
@@ -2802,13 +3148,27 @@ impl Database {
 
                 for (idx, &num_id) in num_ids.iter().enumerate() {
                     let pos = (max_pos + 1) + (idx as i64);
+                    let mut item_ts = now;
+                    if let Some(ref uid) = sync_uid {
+                        let pt_key = format!("{}::{}", uid, num_id);
+                        let prev_tomb = tombstone_ts(&tx, "playlist_track", &pt_key);
+                        item_ts = item_ts.max(prev_tomb.saturating_add(1));
+                        clear_tombstone(&tx, "playlist_track", &pt_key);
+                    }
+                    if pid == LIKED_PLAYLIST_ID {
+                        let num_key = num_id.to_string();
+                        let prev_tomb = tombstone_ts(&tx, "liked_song", &num_key);
+                        item_ts = item_ts.max(prev_tomb.saturating_add(1));
+                        clear_tombstone(&tx, "liked_song", &num_key);
+                    }
                     let changed = ins_pt
-                        .execute(params![pid, num_id, pos, now])
+                        .execute(params![pid, num_id, pos, item_ts])
                         .map_err(|e| e.to_string())?;
                     if changed > 0 {
                         if let Some(ref mut liked_stmt) = ins_liked {
-                            let _ = liked_stmt.execute(params![num_id, now]);
+                            let _ = liked_stmt.execute(params![num_id, item_ts]);
                         }
+                        max_ts = max_ts.max(item_ts);
                         inserted_ids.push(num_id);
                     }
                 }
@@ -2816,8 +3176,8 @@ impl Database {
 
             if !inserted_ids.is_empty() {
                 let _ = tx.execute(
-                    "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-                    params![now, pid],
+                    "UPDATE playlists SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+                    params![max_ts, pid],
                 );
             }
 
@@ -2888,17 +3248,33 @@ impl Database {
         {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let prev_added: i64 = tx
+                .query_row(
+                    "SELECT added_at FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
+                    params![pid, num_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let ts = now.max(prev_added.saturating_add(1));
+            if let Some(uid) = playlist_sync_uid_conn(&tx, pid) {
+                let pt_key = format!("{}::{}", uid, num_id);
+                record_tombstone(&tx, "playlist_track", &pt_key, ts);
+            }
             tx.execute(
                 "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
                 params![pid, num_id],
             )
             .map_err(|e| e.to_string())?;
             if pid == LIKED_PLAYLIST_ID {
+                record_tombstone(&tx, "liked_song", &num_id.to_string(), ts);
                 let _ = tx.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![num_id]);
             }
             let _ = tx.execute(
-                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-                params![now, pid],
+                "UPDATE playlists SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+                params![ts, pid],
             );
             tx.commit().map_err(|e| e.to_string())?;
         }
@@ -3643,6 +4019,46 @@ impl Database {
         }
     }
 
+    pub fn get_cached_lyric_translation(
+        &self,
+        num_id: i64,
+        target_lang: &str,
+        expected_source_hash: &str,
+    ) -> Option<String> {
+        let conn = self.read_pool.get()?;
+        let val = conn
+            .prepare_cached(
+                "SELECT tlyric FROM lyrics_translations
+                 WHERE num_id = ?1 AND target_lang = ?2 AND source_hash = ?3",
+            )
+            .ok()?
+            .query_row(params![num_id, target_lang, expected_source_hash], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten();
+        val
+    }
+
+    pub fn save_lyric_translation(
+        &self,
+        num_id: i64,
+        target_lang: &str,
+        source_hash: &str,
+        tlyric: &str,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT OR REPLACE INTO lyrics_translations
+                 (num_id, target_lang, source_hash, tlyric, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            ) {
+                let _ = stmt.execute(params![num_id, target_lang, source_hash, tlyric, now_ms()]);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Local Folders & Library Management
     // ------------------------------------------------------------------------
@@ -3741,6 +4157,14 @@ impl Database {
              )",
             params![path_prefix, prefix, upper],
         );
+        let _ = tx.execute(
+            "DELETE FROM lyrics_translations WHERE num_id IN (
+                 SELECT num_id FROM tracks
+                 WHERE storage_tier = 'local'
+                   AND (audio_path = ?1 OR (audio_path >= ?2 AND audio_path < ?3))
+             )",
+            params![path_prefix, prefix, upper],
+        );
         let deleted = tx
             .execute(
                 "DELETE FROM tracks
@@ -3781,16 +4205,24 @@ impl Database {
         if !missing.is_empty() {
             if let Ok(mut conn) = self.conn.lock() {
                 if let Ok(tx) = conn.transaction() {
-                    if let (Ok(mut d_liked), Ok(mut d_pt), Ok(mut d_lrc), Ok(mut d_track)) = (
+                    if let (
+                        Ok(mut d_liked),
+                        Ok(mut d_pt),
+                        Ok(mut d_lrc),
+                        Ok(mut d_tr),
+                        Ok(mut d_track),
+                    ) = (
                         tx.prepare_cached("DELETE FROM liked_songs WHERE num_id = ?1"),
                         tx.prepare_cached("DELETE FROM playlist_tracks WHERE num_id = ?1"),
                         tx.prepare_cached("DELETE FROM lyrics_cache WHERE num_id = ?1"),
+                        tx.prepare_cached("DELETE FROM lyrics_translations WHERE num_id = ?1"),
                         tx.prepare_cached("DELETE FROM tracks WHERE num_id = ?1"),
                     ) {
                         for &id in &missing {
                             let _ = d_liked.execute(params![id]);
                             let _ = d_pt.execute(params![id]);
                             let _ = d_lrc.execute(params![id]);
+                            let _ = d_tr.execute(params![id]);
                             let _ = d_track.execute(params![id]);
                         }
                     }
@@ -3886,6 +4318,33 @@ impl Database {
         missing
     }
 
+    pub fn get_vault_sync_audio(&self) -> bool {
+        self.get_kv("vault_sync_audio")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    pub fn set_vault_sync_audio(&self, enabled: bool) {
+        self.set_kv("vault_sync_audio", if enabled { "true" } else { "false" });
+    }
+
+    pub fn clear_vault_dir(&self) {
+        self.set_kv("vault_dir", "");
+    }
+
+    pub fn configured_vault_dir(&self) -> Option<PathBuf> {
+        if let Ok(v) = std::env::var("OTO_VAULT_DIR") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(PathBuf::from(t));
+            }
+        }
+        self.get_kv("vault_dir")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
     pub fn get_vault_status(&self) -> Value {
         let vault_dir = self.resolve_vault_dir();
         let rclone_remote = self.get_kv("vault_rclone_remote").unwrap_or_default();
@@ -3893,134 +4352,106 @@ impl Database {
             .get_kv("vault_last_sync_ms")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
+        let sync_audio = self.get_vault_sync_audio();
         let uncached = self.list_uncached_playlist_tracks().len();
-        let snapshot_exists = vault_dir
+        let has_v2 = vault_dir
+            .as_ref()
+            .map(|d| d.join(VAULT_SYNC_MANIFEST_FILE).is_file())
+            .unwrap_or(false);
+        let has_legacy = vault_dir
             .as_ref()
             .map(|d| d.join("library.snapshot.db").is_file())
             .unwrap_or(false);
+        let sync_format = if has_v2 {
+            json!("v2")
+        } else if has_legacy {
+            json!("legacy")
+        } else {
+            Value::Null
+        };
 
         json!({
             "baseDir": self.base_dir.to_string_lossy().to_string(),
             "vaultDir": vault_dir.map(|d| d.to_string_lossy().to_string()),
             "rcloneRemote": if rclone_remote.is_empty() { Value::Null } else { json!(rclone_remote) },
-            "snapshotExists": snapshot_exists,
+            "snapshotExists": has_v2 || has_legacy,
+            "syncFormat": sync_format,
+            "syncAudio": sync_audio,
             "lastSyncMs": last_sync_ms,
             "uncachedPlaylistTracks": uncached
         })
     }
 
-    /// Synchronize local SQLite database, library audio, and covers with a Cloud Vault folder
-    /// (and optional `rclone` remote such as `gdrive:OtoVault`).
+    /// Synchronize playlists, likes, albums, tracks, and lyrics bidirectionally with a Cloud Vault
+    /// folder using the user's persisted `vault_sync_audio` preference (metadata-only by default).
     pub fn sync_with_vault_dir(&self, vault_dir: &Path) -> Result<Value, String> {
-        let vault_audio_lib = vault_dir.join("audio").join("library");
-        let vault_covers = vault_dir.join("covers");
-        fs::create_dir_all(&vault_audio_lib).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&vault_covers).map_err(|e| e.to_string())?;
+        self.sync_with_vault_dir_with_options(vault_dir, self.get_vault_sync_audio())
+    }
 
+    /// Bidirectional Cloud Vault sync:
+    /// - Always merges and exports lightweight `vault_sync_v2.json` (playlists by stable `sync_uid`,
+    ///   LWW tombstones for deletions/renames/reorders, liked songs, saved albums, track metadata,
+    ///   play counts, and cached lyrics).
+    /// - Optionally synchronizes `audio/library` and `covers` only when `sync_audio == true`.
+    pub fn sync_with_vault_dir_with_options(
+        &self,
+        vault_dir: &Path,
+        sync_audio: bool,
+    ) -> Result<Value, String> {
+        fs::create_dir_all(vault_dir).map_err(|e| e.to_string())?;
         self.set_kv("vault_dir", &vault_dir.to_string_lossy());
 
-        let snapshot_path = vault_dir.join("library.snapshot.db");
+        let manifest_path = vault_dir.join(VAULT_SYNC_MANIFEST_FILE);
+        let legacy_snapshot_path = vault_dir.join("library.snapshot.db");
         let mut merged_from_snapshot = false;
 
-        // 1. If a remote snapshot exists in the Vault, safely copy it to temp and merge via ATTACH DATABASE
-        if snapshot_path.is_file()
-            && fs::metadata(&snapshot_path)
+        // 1. Merge incoming state: prefer v2 JSON manifest; fall back once to legacy SQLite snapshot.
+        if manifest_path.is_file() {
+            let raw = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("Failed to read {}: {}", VAULT_SYNC_MANIFEST_FILE, e))?;
+            let remote: VaultSyncManifest = serde_json::from_str(&raw)
+                .map_err(|e| format!("Failed to parse {}: {}", VAULT_SYNC_MANIFEST_FILE, e))?;
+            self.merge_vault_manifest(&remote)?;
+            merged_from_snapshot = true;
+        } else if legacy_snapshot_path.is_file()
+            && fs::metadata(&legacy_snapshot_path)
                 .map(|m| m.len() > 4096)
                 .unwrap_or(false)
         {
-            let temp_attach = std::env::temp_dir().join(format!("oto-vault-attach-{}.db", now_ms()));
-            if fs::copy(&snapshot_path, &temp_attach).is_ok() {
-                if let Ok(conn) = self.conn.lock() {
-                    let attach_str = temp_attach.to_string_lossy().to_string();
-                    if conn
-                        .execute("ATTACH DATABASE ?1 AS vault_db", params![attach_str])
-                        .is_ok()
-                    {
-                        // Merge tracks
-                        let _ = conn.execute_batch(
-                            "INSERT OR IGNORE INTO main.tracks (
-                                num_id, raw_id, name, artists_json, album_json, duration_ms,
-                                source_type, source_url, audio_path, storage_tier, file_size,
-                                track_no, disc_no, play_count, last_played_at, created_at
-                             )
-                             SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
-                                    source_type, source_url, audio_path, storage_tier, file_size,
-                                    track_no, disc_no, play_count, last_played_at, created_at
-                             FROM vault_db.tracks;
-
-                             UPDATE main.tracks
-                             SET play_count = MAX(main.tracks.play_count, COALESCE((SELECT v.play_count FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id), 0)),
-                                 last_played_at = MAX(main.tracks.last_played_at, COALESCE((SELECT v.last_played_at FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id), 0)),
-                                 storage_tier = CASE
-                                     WHEN main.tracks.storage_tier = 'none' AND COALESCE((SELECT v.storage_tier FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id), 'none') != 'none'
-                                     THEN (SELECT v.storage_tier FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id)
-                                     ELSE main.tracks.storage_tier
-                                 END,
-                                 audio_path = CASE
-                                     WHEN main.tracks.audio_path IS NULL THEN (SELECT v.audio_path FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id)
-                                     ELSE main.tracks.audio_path
-                                 END,
-                                 file_size = CASE
-                                     WHEN main.tracks.file_size = 0 THEN COALESCE((SELECT v.file_size FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id), 0)
-                                     ELSE main.tracks.file_size
-                                 END
-                             WHERE EXISTS (SELECT 1 FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id);
-
-                             INSERT OR IGNORE INTO main.liked_songs (num_id, added_at)
-                             SELECT num_id, added_at FROM vault_db.liked_songs;
-
-                             INSERT OR IGNORE INTO main.lyrics_cache (num_id, lrc, tlyric, plain, updated_at)
-                             SELECT num_id, lrc, tlyric, plain, updated_at FROM vault_db.lyrics_cache;
-
-                             INSERT OR IGNORE INTO main.playlists (id, name, description, cover_url, source_url, owner, created_at, updated_at, last_played_at)
-                             SELECT id, name, description, cover_url, source_url, owner, created_at, updated_at, COALESCE(last_played_at, 0)
-                             FROM vault_db.playlists;
-
-                             INSERT OR IGNORE INTO main.playlist_tracks (playlist_id, position, num_id, added_at)
-                             SELECT playlist_id, position, num_id, added_at FROM vault_db.playlist_tracks;",
-                        );
-                        let _ = conn.execute("DETACH DATABASE vault_db", []);
-                        Self::backfill_track_search_columns(&conn);
-                        merged_from_snapshot = true;
-                    }
-                }
-                let _ = fs::remove_file(&temp_attach);
-            }
+            merged_from_snapshot = self.merge_legacy_vault_snapshot(&legacy_snapshot_path)?;
         }
 
-        // 2. Promote any cached tracks that belong to playlists/liked into `library/`
-        let playlist_track_ids: Vec<i64> = {
-            let Ok(conn) = self.conn.lock() else {
-                return Err("DB lock poisoned".into());
-            };
-            let mut stmt = conn
-                .prepare("SELECT DISTINCT num_id FROM (SELECT num_id FROM playlist_tracks UNION SELECT num_id FROM liked_songs)")
-                .map_err(|e| e.to_string())?;
-            let ids = stmt
-                .query_map([], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
-            ids
-        };
-        for id in playlist_track_ids {
-            let _ = self.get_cached_audio_path(id);
-            self.sync_track_tier(id);
-        }
+        // 2. Export reconciled lightweight metadata manifest atomically
+        let exported_manifest = self.export_vault_manifest()?;
+        let playlists_synced = exported_manifest.playlists.len();
+        let tracks_synced = exported_manifest.tracks.len();
+        let liked_count = exported_manifest.liked_songs.len();
+        let saved_albums_count = exported_manifest.saved_albums.len();
 
-        // 3. Two-way file sync for `audio/library` and `covers`
-        let (audio_pushed, audio_pulled) =
-            sync_directory_pair(&self.library_audio_dir, &vault_audio_lib);
-        let (covers_pushed, covers_pulled) = sync_directory_pair(&self.covers_dir, &vault_covers);
+        let serialized = serde_json::to_vec_pretty(&exported_manifest)
+            .map_err(|e| format!("Failed to serialize vault manifest: {}", e))?;
+        let manifest_bytes = serialized.len();
+        atomic_write_bytes(&manifest_path, &serialized)?;
 
-        // Relink any tracks whose audio files were just pulled into `self.library_audio_dir`
-        if audio_pulled > 0 {
-            let all_ids: Vec<i64> = {
+        // 3. Optional two-way file sync for `audio/library` and `covers` (off by default)
+        let mut audio_pushed = 0usize;
+        let mut audio_pulled = 0usize;
+        let mut covers_pushed = 0usize;
+        let mut covers_pulled = 0usize;
+
+        if sync_audio {
+            let vault_audio_lib = vault_dir.join("audio").join("library");
+            let vault_covers = vault_dir.join("covers");
+            fs::create_dir_all(&vault_audio_lib).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&vault_covers).map_err(|e| e.to_string())?;
+
+            // Promote any cached tracks that belong to playlists/liked into `library/`
+            let playlist_track_ids: Vec<i64> = {
                 let Ok(conn) = self.conn.lock() else {
                     return Err("DB lock poisoned".into());
                 };
                 let mut stmt = conn
-                    .prepare("SELECT num_id FROM tracks WHERE storage_tier != 'local'")
+                    .prepare("SELECT DISTINCT num_id FROM (SELECT num_id FROM playlist_tracks UNION SELECT num_id FROM liked_songs)")
                     .map_err(|e| e.to_string())?;
                 let ids = stmt
                     .query_map([], |r| r.get(0))
@@ -4029,22 +4460,38 @@ impl Database {
                     .collect();
                 ids
             };
-            for id in all_ids {
+            for id in playlist_track_ids {
                 let _ = self.get_cached_audio_path(id);
+                self.sync_track_tier(id);
+            }
+
+            let (ap, al) = sync_directory_pair(&self.library_audio_dir, &vault_audio_lib);
+            let (cp, cl) = sync_directory_pair(&self.covers_dir, &vault_covers);
+            audio_pushed = ap;
+            audio_pulled = al;
+            covers_pushed = cp;
+            covers_pulled = cl;
+
+            if audio_pulled > 0 {
+                let all_ids: Vec<i64> = {
+                    let Ok(conn) = self.conn.lock() else {
+                        return Err("DB lock poisoned".into());
+                    };
+                    let mut stmt = conn
+                        .prepare("SELECT num_id FROM tracks WHERE storage_tier != 'local'")
+                        .map_err(|e| e.to_string())?;
+                    let ids = stmt
+                        .query_map([], |r| r.get(0))
+                        .map_err(|e| e.to_string())?
+                        .filter_map(Result::ok)
+                        .collect();
+                    ids
+                };
+                for id in all_ids {
+                    let _ = self.get_cached_audio_path(id);
+                }
             }
         }
-
-        // 4. Export a clean, single-file, lock-free SQLite snapshot via `VACUUM INTO`
-        let temp_export = std::env::temp_dir().join(format!("oto-vault-export-{}.db", now_ms()));
-        {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-            let export_str = temp_export.to_string_lossy().to_string();
-            conn.execute("VACUUM INTO ?1", params![export_str])
-                .map_err(|e| format!("VACUUM INTO failed: {}", e))?;
-        }
-        fs::copy(&temp_export, &snapshot_path).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&temp_export);
 
         let sync_ts = now_ms();
         self.set_kv("vault_last_sync_ms", &sync_ts.to_string());
@@ -4052,19 +4499,937 @@ impl Database {
         let meta = json!({
             "ok": true,
             "vaultDir": vault_dir.to_string_lossy().to_string(),
+            "syncFormat": "v2",
+            "syncAudio": sync_audio,
             "mergedFromSnapshot": merged_from_snapshot,
+            "playlistsSynced": playlists_synced,
+            "tracksSynced": tracks_synced,
+            "likedCount": liked_count,
+            "savedAlbumsCount": saved_albums_count,
+            "manifestBytes": manifest_bytes,
             "audioPushed": audio_pushed,
             "audioPulled": audio_pulled,
             "coversPushed": covers_pushed,
             "coversPulled": covers_pulled,
             "syncedAtMs": sync_ts
         });
-        let _ = fs::write(
-            vault_dir.join("sync_meta.json"),
-            serde_json::to_string_pretty(&meta).unwrap_or_default(),
-        );
+        let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
+        let _ = atomic_write_bytes(&vault_dir.join("sync_meta.json"), &meta_bytes);
 
         Ok(meta)
+    }
+
+    fn merge_vault_manifest(&self, remote: &VaultSyncManifest) -> Result<(), String> {
+        let now = now_ms();
+        let cutoff = now.saturating_sub(TOMBSTONE_RETENTION_MS);
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // 1. Combine tombstones (LWW max timestamp per entity)
+        let mut tombstones: HashMap<(String, String), i64> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT entity_type, entity_key, deleted_at FROM sync_tombstones")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.filter_map(Result::ok) {
+                tombstones.insert((row.0, row.1), row.2);
+            }
+        }
+        for t in &remote.tombstones {
+            let key = (t.entity_type.clone(), t.entity_key.clone());
+            let entry = tombstones.entry(key).or_insert(0);
+            if t.deleted_at > *entry {
+                *entry = t.deleted_at;
+            }
+        }
+
+        // 2. Merge portable track metadata (never overwrite local OS audio_path or storage_tier)
+        {
+            let mut ins_track = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO tracks (
+                         num_id, raw_id, name, artists_json, album_json, duration_ms,
+                         source_type, source_url, audio_path, storage_tier, file_size,
+                         track_no, disc_no, play_count, last_played_at, created_at,
+                         search_artists, search_album, album_pic
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'none', 0, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut upd_track = tx
+                .prepare_cached(
+                    "UPDATE tracks
+                     SET play_count = MAX(play_count, ?1),
+                         last_played_at = MAX(last_played_at, ?2),
+                         source_url = CASE
+                             WHEN (source_url IS NULL OR source_url = '') AND ?3 IS NOT NULL AND ?3 != '' THEN ?3
+                             ELSE source_url
+                         END,
+                         album_json = CASE
+                             WHEN (album_pic = '' OR album_pic = '/img/cover-blank.svg') AND ?4 != '' THEN ?5
+                             ELSE album_json
+                         END,
+                         album_pic = CASE
+                             WHEN (album_pic = '' OR album_pic = '/img/cover-blank.svg') AND ?4 != '' THEN ?4
+                             ELSE album_pic
+                         END,
+                         search_artists = CASE
+                             WHEN search_artists = '' AND ?6 != '' THEN ?6
+                             ELSE search_artists
+                         END,
+                         search_album = CASE
+                             WHEN search_album = '' AND ?7 != '' THEN ?7
+                             ELSE search_album
+                         END
+                     WHERE num_id = ?8",
+                )
+                .map_err(|e| e.to_string())?;
+
+            for tr in &remote.tracks {
+                let (search_artists, search_album, album_pic) =
+                    extract_search_columns_from_json(&tr.artists_json, &tr.album_json);
+                let inserted = ins_track
+                    .execute(params![
+                        tr.num_id,
+                        tr.raw_id,
+                        tr.name,
+                        tr.artists_json,
+                        tr.album_json,
+                        tr.duration_ms,
+                        tr.source_type,
+                        tr.source_url,
+                        tr.track_no,
+                        tr.disc_no,
+                        tr.play_count,
+                        tr.last_played_at,
+                        tr.created_at,
+                        search_artists,
+                        search_album,
+                        album_pic,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                if inserted == 0 {
+                    upd_track
+                        .execute(params![
+                            tr.play_count,
+                            tr.last_played_at,
+                            tr.source_url,
+                            album_pic,
+                            tr.album_json,
+                            search_artists,
+                            search_album,
+                            tr.num_id,
+                        ])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        // 3. Merge liked_songs + canonical Playlist #1 (LWW-Element-Set)
+        {
+            let mut local_liked: HashMap<i64, i64> = HashMap::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT num_id, added_at FROM liked_songs")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for (nid, ts) in rows.filter_map(Result::ok) {
+                    local_liked.insert(nid, ts);
+                }
+            }
+            let mut remote_liked: HashMap<i64, i64> = HashMap::new();
+            for item in &remote.liked_songs {
+                remote_liked
+                    .entry(item.num_id)
+                    .and_modify(|ts| *ts = (*ts).max(item.added_at))
+                    .or_insert(item.added_at);
+            }
+            // Also include any Playlist #1 tracks from remote manifest for completeness
+            if let Some(remote_liked_pl) = remote
+                .playlists
+                .iter()
+                .find(|p| p.sync_uid == LIKED_PLAYLIST_SYNC_UID)
+            {
+                for pt in &remote_liked_pl.tracks {
+                    remote_liked
+                        .entry(pt.num_id)
+                        .and_modify(|ts| *ts = (*ts).max(pt.added_at))
+                        .or_insert(pt.added_at);
+                }
+                let _ = tx.execute(
+                    "UPDATE playlists
+                     SET last_played_at = MAX(last_played_at, ?1),
+                         updated_at = MAX(updated_at, ?2)
+                     WHERE id = ?3",
+                    params![
+                        remote_liked_pl.last_played_at,
+                        remote_liked_pl.updated_at,
+                        LIKED_PLAYLIST_ID
+                    ],
+                );
+            }
+
+            let mut all_liked_ids: HashSet<i64> = HashSet::new();
+            all_liked_ids.extend(local_liked.keys().copied());
+            all_liked_ids.extend(remote_liked.keys().copied());
+
+            for nid in all_liked_ids {
+                let best_added = local_liked
+                    .get(&nid)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(remote_liked.get(&nid).copied().unwrap_or(0));
+                let k_liked = ("liked_song".to_string(), nid.to_string());
+                let k_pt = (
+                    "playlist_track".to_string(),
+                    format!("{}::{}", LIKED_PLAYLIST_SYNC_UID, nid),
+                );
+                let tomb = tombstones
+                    .get(&k_liked)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(tombstones.get(&k_pt).copied().unwrap_or(0));
+
+                if tomb >= best_added {
+                    let _ = tx.execute("DELETE FROM liked_songs WHERE num_id = ?1", params![nid]);
+                    let _ = tx.execute(
+                        "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
+                        params![LIKED_PLAYLIST_ID, nid],
+                    );
+                    tombstones.insert(k_liked, tomb);
+                    tombstones.insert(k_pt, tomb);
+                } else {
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO liked_songs (num_id, added_at) VALUES (?1, ?2)",
+                        params![nid, best_added],
+                    );
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO playlist_tracks (playlist_id, num_id, position, added_at)
+                         VALUES (?1, ?2, 0, ?3)",
+                        params![LIKED_PLAYLIST_ID, nid, best_added],
+                    );
+                    tombstones.remove(&k_liked);
+                    tombstones.remove(&k_pt);
+                }
+            }
+        }
+
+        // 4. Merge user playlists by stable `sync_uid` (handles renames, edits, reorders, deletes & tracks)
+        {
+            struct LocalPlMeta {
+                id: i64,
+                created_at: i64,
+                updated_at: i64,
+                last_played_at: i64,
+            }
+            let mut local_playlists: HashMap<String, LocalPlMeta> = HashMap::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, sync_uid, created_at, updated_at, COALESCE(last_played_at, 0)
+                         FROM playlists WHERE id != 1 AND sync_uid != ''",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(1)?,
+                            LocalPlMeta {
+                                id: r.get(0)?,
+                                created_at: r.get(2)?,
+                                updated_at: r.get(3)?,
+                                last_played_at: r.get(4)?,
+                            },
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for (uid, meta) in rows.filter_map(Result::ok) {
+                    local_playlists.insert(uid, meta);
+                }
+            }
+
+            let mut remote_playlists: HashMap<String, &VaultSyncPlaylist> = HashMap::new();
+            for pl in &remote.playlists {
+                if pl.sync_uid == LIKED_PLAYLIST_SYNC_UID || pl.sync_uid.trim().is_empty() {
+                    continue;
+                }
+                remote_playlists.insert(pl.sync_uid.clone(), pl);
+            }
+
+            let mut all_uids: HashSet<String> = HashSet::new();
+            all_uids.extend(local_playlists.keys().cloned());
+            all_uids.extend(remote_playlists.keys().cloned());
+
+            for uid in all_uids {
+                let local_opt = local_playlists.get(&uid);
+                let remote_opt = remote_playlists.get(&uid).copied();
+                let local_updated = local_opt.map(|l| l.updated_at).unwrap_or(0);
+                let remote_updated = remote_opt.map(|r| r.updated_at).unwrap_or(0);
+                let best_updated = local_updated.max(remote_updated);
+
+                let pl_tomb_key = ("playlist".to_string(), uid.clone());
+                let pl_tomb = tombstones.get(&pl_tomb_key).copied().unwrap_or(0);
+
+                if pl_tomb >= best_updated {
+                    // Playlist was deleted more recently than any edit on either side
+                    if let Some(l) = local_opt {
+                        let _ = tx.execute(
+                            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                            params![l.id],
+                        );
+                        let _ = tx.execute("DELETE FROM playlists WHERE id = ?1", params![l.id]);
+                    }
+                    continue;
+                }
+
+                // Alive: drop stale playlist tombstone if any
+                tombstones.remove(&pl_tomb_key);
+
+                let (local_pid, remote_newer) = match (local_opt, remote_opt) {
+                    (Some(l), Some(r)) => {
+                        let r_newer = r.updated_at > l.updated_at;
+                        let merged_created = match (l.created_at > 0, r.created_at > 0) {
+                            (true, true) => l.created_at.min(r.created_at),
+                            (true, false) => l.created_at,
+                            _ => r.created_at,
+                        };
+                        let merged_last_played = l.last_played_at.max(r.last_played_at);
+                        if r_newer {
+                            tx.execute(
+                                "UPDATE playlists
+                                 SET name = ?1, description = ?2, cover_url = ?3, source_url = ?4,
+                                     owner = ?5, pinned = ?6, sort_order = ?7, tags = ?8,
+                                     created_at = ?9, updated_at = ?10, last_played_at = ?11
+                                 WHERE id = ?12",
+                                params![
+                                    r.name,
+                                    r.description,
+                                    r.cover_url,
+                                    r.source_url,
+                                    r.owner,
+                                    r.pinned,
+                                    r.sort_order,
+                                    r.tags,
+                                    merged_created,
+                                    r.updated_at,
+                                    merged_last_played,
+                                    l.id,
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        } else {
+                            let _ = tx.execute(
+                                "UPDATE playlists SET created_at = ?1, last_played_at = ?2 WHERE id = ?3",
+                                params![merged_created, merged_last_played, l.id],
+                            );
+                        }
+                        (l.id, r_newer)
+                    }
+                    (None, Some(r)) => {
+                        tx.execute(
+                            "INSERT INTO playlists (
+                                 name, description, cover_url, source_url, owner,
+                                 pinned, sort_order, tags, sync_uid,
+                                 created_at, updated_at, last_played_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            params![
+                                r.name,
+                                r.description,
+                                r.cover_url,
+                                r.source_url,
+                                r.owner,
+                                r.pinned,
+                                r.sort_order,
+                                r.tags,
+                                r.sync_uid,
+                                r.created_at,
+                                r.updated_at,
+                                r.last_played_at,
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        (tx.last_insert_rowid(), true)
+                    }
+                    (Some(l), None) => (l.id, false),
+                    (None, None) => continue,
+                };
+
+                // Merge playlist tracks via LWW-Element-Set
+                let mut local_tracks: HashMap<i64, (i64, i64)> = HashMap::new();
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT num_id, position, added_at FROM playlist_tracks WHERE playlist_id = ?1",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(params![local_pid], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    for (nid, pos, ts) in rows.filter_map(Result::ok) {
+                        local_tracks.insert(nid, (pos, ts));
+                    }
+                }
+                let mut remote_tracks: HashMap<i64, (i64, i64)> = HashMap::new();
+                if let Some(r) = remote_opt {
+                    for pt in &r.tracks {
+                        remote_tracks.insert(pt.num_id, (pt.position, pt.added_at));
+                    }
+                }
+
+                let mut all_tids: HashSet<i64> = HashSet::new();
+                all_tids.extend(local_tracks.keys().copied());
+                all_tids.extend(remote_tracks.keys().copied());
+
+                for nid in all_tids {
+                    let pt_tomb_key = (
+                        "playlist_track".to_string(),
+                        format!("{}::{}", uid, nid),
+                    );
+                    let pt_tomb = tombstones.get(&pt_tomb_key).copied().unwrap_or(0);
+                    let l_entry = local_tracks.get(&nid).copied();
+                    let r_entry = remote_tracks.get(&nid).copied();
+                    let best_added = l_entry
+                        .map(|e| e.1)
+                        .unwrap_or(0)
+                        .max(r_entry.map(|e| e.1).unwrap_or(0));
+
+                    if pt_tomb >= best_added {
+                        let _ = tx.execute(
+                            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND num_id = ?2",
+                            params![local_pid, nid],
+                        );
+                    } else {
+                        let pos = match (l_entry, r_entry) {
+                            (Some((lp, lt)), Some((rp, rt))) => {
+                                if rt > lt || (rt == lt && remote_newer) {
+                                    rp
+                                } else {
+                                    lp
+                                }
+                            }
+                            (None, Some((rp, _))) => rp,
+                            (Some((lp, _)), None) => lp,
+                            (None, None) => 0,
+                        };
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO playlist_tracks (playlist_id, num_id, position, added_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![local_pid, nid, pos, best_added],
+                        );
+                        tombstones.remove(&pt_tomb_key);
+                    }
+                }
+            }
+        }
+
+        // 5. Merge saved_albums (LWW-Element-Set)
+        {
+            let mut local_albums: HashMap<String, (String, i64)> = HashMap::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT album_id, album_json, added_at FROM saved_albums")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for (aid, ajson, ts) in rows.filter_map(Result::ok) {
+                    local_albums.insert(aid, (ajson, ts));
+                }
+            }
+            let mut remote_albums: HashMap<String, &VaultSyncSavedAlbum> = HashMap::new();
+            for al in &remote.saved_albums {
+                remote_albums.insert(al.album_id.clone(), al);
+            }
+
+            let mut all_aids: HashSet<String> = HashSet::new();
+            all_aids.extend(local_albums.keys().cloned());
+            all_aids.extend(remote_albums.keys().cloned());
+
+            for aid in all_aids {
+                let tomb_key = ("saved_album".to_string(), aid.clone());
+                let tomb = tombstones.get(&tomb_key).copied().unwrap_or(0);
+                let l_opt = local_albums.get(&aid);
+                let r_opt = remote_albums.get(&aid).copied();
+                let best_added = l_opt
+                    .map(|l| l.1)
+                    .unwrap_or(0)
+                    .max(r_opt.map(|r| r.added_at).unwrap_or(0));
+
+                if tomb >= best_added {
+                    let _ = tx.execute("DELETE FROM saved_albums WHERE album_id = ?1", params![aid]);
+                } else {
+                    let chosen_json = match (l_opt, r_opt) {
+                        (Some((lj, lt)), Some(r)) => {
+                            if r.added_at > *lt {
+                                r.album_json.as_str()
+                            } else {
+                                lj.as_str()
+                            }
+                        }
+                        (None, Some(r)) => r.album_json.as_str(),
+                        (Some((lj, _)), None) => lj.as_str(),
+                        (None, None) => continue,
+                    };
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO saved_albums (album_id, album_json, added_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![aid, chosen_json, best_added],
+                    );
+                    tombstones.remove(&tomb_key);
+                }
+            }
+        }
+
+        // 6. Merge lyrics_cache & lyrics_translations (newest non-empty wins)
+        {
+            let mut upsert_lrc = tx
+                .prepare_cached(
+                    "INSERT INTO lyrics_cache (num_id, lrc, tlyric, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(num_id) DO UPDATE SET
+                         lrc = CASE WHEN excluded.lrc != '' AND (lyrics_cache.lrc = '' OR excluded.updated_at > lyrics_cache.updated_at) THEN excluded.lrc ELSE lyrics_cache.lrc END,
+                         tlyric = CASE WHEN excluded.tlyric != '' AND (lyrics_cache.tlyric = '' OR excluded.updated_at > lyrics_cache.updated_at) THEN excluded.tlyric ELSE lyrics_cache.tlyric END,
+                         updated_at = MAX(lyrics_cache.updated_at, excluded.updated_at)",
+                )
+                .map_err(|e| e.to_string())?;
+            for item in &remote.lyrics {
+                let _ = upsert_lrc.execute(params![
+                    item.num_id,
+                    item.lrc,
+                    item.tlyric,
+                    item.updated_at
+                ]);
+            }
+
+            let mut upsert_tr = tx
+                .prepare_cached(
+                    "INSERT INTO lyrics_translations (num_id, target_lang, source_hash, tlyric, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(num_id, target_lang) DO UPDATE SET
+                         source_hash = CASE WHEN excluded.updated_at > lyrics_translations.updated_at THEN excluded.source_hash ELSE lyrics_translations.source_hash END,
+                         tlyric = CASE WHEN excluded.updated_at > lyrics_translations.updated_at THEN excluded.tlyric ELSE lyrics_translations.tlyric END,
+                         updated_at = MAX(lyrics_translations.updated_at, excluded.updated_at)",
+                )
+                .map_err(|e| e.to_string())?;
+            for item in &remote.lyrics_translations {
+                let _ = upsert_tr.execute(params![
+                    item.num_id,
+                    item.target_lang,
+                    item.source_hash,
+                    item.tlyric,
+                    item.updated_at
+                ]);
+            }
+        }
+
+        // 7. Persist reconciled tombstones (pruning ancient entries older than 365 days)
+        tx.execute("DELETE FROM sync_tombstones", [])
+            .map_err(|e| e.to_string())?;
+        {
+            let mut ins_tomb = tx
+                .prepare_cached(
+                    "INSERT INTO sync_tombstones (entity_type, entity_key, deleted_at)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|e| e.to_string())?;
+            for ((etype, ekey), ts) in tombstones {
+                if ts >= cutoff {
+                    let _ = ins_tomb.execute(params![etype, ekey, ts]);
+                }
+            }
+        }
+
+        // 8. Invalidate materialized playlist summary cache so UI sees fresh merged state
+        let _ = tx.execute("DELETE FROM playlist_summary_cache", []);
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Self::backfill_track_search_columns(&conn);
+        Ok(())
+    }
+
+    fn export_vault_manifest(&self) -> Result<VaultSyncManifest, String> {
+        let now = now_ms();
+        let cutoff = now.saturating_sub(TOMBSTONE_RETENTION_MS);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        // Collect all playlists and their tracks
+        let mut playlists: Vec<VaultSyncPlaylist> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, sync_uid, name, description, cover_url, source_url,
+                            COALESCE(owner, 'me'), COALESCE(pinned, 0), COALESCE(sort_order, 0),
+                            COALESCE(tags, ''), created_at, updated_at, COALESCE(last_played_at, 0)
+                     FROM playlists
+                     ORDER BY id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, i64>(12)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+
+            let mut pt_stmt = conn
+                .prepare(
+                    "SELECT num_id, position, added_at
+                     FROM playlist_tracks
+                     WHERE playlist_id = ?1
+                     ORDER BY position ASC, added_at ASC, num_id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+
+            for row in rows.filter_map(Result::ok) {
+                let (
+                    pid,
+                    raw_uid,
+                    name,
+                    description,
+                    cover_url,
+                    source_url,
+                    owner,
+                    pinned,
+                    sort_order,
+                    tags,
+                    created_at,
+                    updated_at,
+                    last_played_at,
+                ) = row;
+                let sync_uid = if pid == LIKED_PLAYLIST_ID {
+                    LIKED_PLAYLIST_SYNC_UID.to_string()
+                } else if raw_uid.trim().is_empty() {
+                    deterministic_legacy_sync_uid(&name, &owner, created_at)
+                } else {
+                    raw_uid
+                };
+                let tracks: Vec<VaultSyncPlaylistTrack> = pt_stmt
+                    .query_map(params![pid], |r| {
+                        Ok(VaultSyncPlaylistTrack {
+                            num_id: r.get(0)?,
+                            position: r.get(1)?,
+                            added_at: r.get(2)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect();
+
+                playlists.push(VaultSyncPlaylist {
+                    sync_uid,
+                    name,
+                    description,
+                    cover_url,
+                    source_url,
+                    owner,
+                    pinned,
+                    sort_order,
+                    tags,
+                    created_at,
+                    updated_at,
+                    last_played_at,
+                    tracks,
+                });
+            }
+        }
+
+        // Liked songs
+        let liked_songs: Vec<VaultSyncLikedSong> = {
+            let mut stmt = conn
+                .prepare("SELECT num_id, added_at FROM liked_songs ORDER BY added_at DESC, num_id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(VaultSyncLikedSong {
+                        num_id: r.get(0)?,
+                        added_at: r.get(1)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        // Saved albums
+        let saved_albums: Vec<VaultSyncSavedAlbum> = {
+            let mut stmt = conn
+                .prepare("SELECT album_id, album_json, added_at FROM saved_albums ORDER BY added_at DESC, album_id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(VaultSyncSavedAlbum {
+                        album_id: r.get(0)?,
+                        album_json: r.get(1)?,
+                        added_at: r.get(2)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        // Export only tracks referenced by playlists, liked_songs, or play history
+        let tracks: Vec<VaultSyncTrack> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                            source_type, source_url, track_no, disc_no,
+                            play_count, last_played_at, created_at
+                     FROM tracks
+                     WHERE num_id IN (
+                         SELECT num_id FROM playlist_tracks
+                         UNION
+                         SELECT num_id FROM liked_songs
+                     ) OR play_count > 0
+                     ORDER BY num_id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(VaultSyncTrack {
+                        num_id: r.get(0)?,
+                        raw_id: r.get(1)?,
+                        name: r.get(2)?,
+                        artists_json: r.get(3)?,
+                        album_json: r.get(4)?,
+                        duration_ms: r.get(5)?,
+                        source_type: r.get(6)?,
+                        source_url: r.get(7)?,
+                        track_no: r.get(8)?,
+                        disc_no: r.get(9)?,
+                        play_count: r.get(10)?,
+                        last_played_at: r.get(11)?,
+                        created_at: r.get(12)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let exported_track_ids: HashSet<i64> = tracks.iter().map(|t| t.num_id).collect();
+
+        // Lyrics for exported tracks
+        let lyrics: Vec<VaultSyncLyric> = {
+            let mut stmt = conn
+                .prepare("SELECT num_id, lrc, tlyric, updated_at FROM lyrics_cache ORDER BY num_id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(VaultSyncLyric {
+                        num_id: r.get(0)?,
+                        lrc: r.get(1)?,
+                        tlyric: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok)
+                .filter(|item| exported_track_ids.contains(&item.num_id))
+                .collect()
+        };
+
+        let lyrics_translations: Vec<VaultSyncLyricTranslation> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT num_id, target_lang, source_hash, tlyric, updated_at
+                     FROM lyrics_translations
+                     ORDER BY num_id ASC, target_lang ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(VaultSyncLyricTranslation {
+                        num_id: r.get(0)?,
+                        target_lang: r.get(1)?,
+                        source_hash: r.get(2)?,
+                        tlyric: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok)
+                .filter(|item| exported_track_ids.contains(&item.num_id))
+                .collect()
+        };
+
+        // Tombstones
+        let tombstones: Vec<VaultSyncTombstone> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entity_type, entity_key, deleted_at
+                     FROM sync_tombstones
+                     WHERE deleted_at >= ?1
+                     ORDER BY entity_type ASC, entity_key ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| {
+                    Ok(VaultSyncTombstone {
+                        entity_type: r.get(0)?,
+                        entity_key: r.get(1)?,
+                        deleted_at: r.get(2)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        Ok(VaultSyncManifest {
+            schema_version: 2,
+            updated_at_ms: now,
+            tracks,
+            playlists,
+            liked_songs,
+            saved_albums,
+            lyrics,
+            lyrics_translations,
+            tombstones,
+        })
+    }
+
+    /// One-time migration fallback for legacy `library.snapshot.db` vaults (before `vault_sync_v2.json`).
+    fn merge_legacy_vault_snapshot(&self, snapshot_path: &Path) -> Result<bool, String> {
+        let temp_attach = std::env::temp_dir().join(format!("oto-vault-attach-{}.db", now_ms()));
+        if fs::copy(snapshot_path, &temp_attach).is_err() {
+            return Ok(false);
+        }
+        let mut merged = false;
+        if let Ok(conn) = self.conn.lock() {
+            let attach_str = temp_attach.to_string_lossy().to_string();
+            if conn
+                .execute("ATTACH DATABASE ?1 AS vault_db", params![attach_str])
+                .is_ok()
+            {
+                // Merge tracks (portable fields only; never clobber local audio_path/storage_tier)
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO main.tracks (
+                         num_id, raw_id, name, artists_json, album_json, duration_ms,
+                         source_type, source_url, audio_path, storage_tier, file_size,
+                         track_no, disc_no, play_count, last_played_at, created_at
+                     )
+                     SELECT num_id, raw_id, name, artists_json, album_json, duration_ms,
+                            source_type, source_url, NULL, 'none', 0,
+                            track_no, disc_no, play_count, last_played_at, created_at
+                     FROM vault_db.tracks",
+                    [],
+                );
+                let _ = conn.execute(
+                    "UPDATE main.tracks
+                     SET play_count = MAX(main.tracks.play_count, COALESCE((SELECT v.play_count FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id), 0)),
+                         last_played_at = MAX(main.tracks.last_played_at, COALESCE((SELECT v.last_played_at FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id), 0))
+                     WHERE EXISTS (SELECT 1 FROM vault_db.tracks v WHERE v.num_id = main.tracks.num_id)",
+                    [],
+                );
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO main.liked_songs (num_id, added_at)
+                     SELECT num_id, added_at FROM vault_db.liked_songs",
+                    [],
+                );
+                // Fixed: lyrics_cache has (num_id, lrc, tlyric, updated_at) — no `plain` column!
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO main.lyrics_cache (num_id, lrc, tlyric, updated_at)
+                     SELECT num_id, lrc, tlyric, updated_at FROM vault_db.lyrics_cache",
+                    [],
+                );
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO main.playlists (id, name, description, cover_url, source_url, owner, created_at, updated_at, last_played_at)
+                     SELECT id, name, description, cover_url, source_url, owner, created_at, updated_at, COALESCE(last_played_at, 0)
+                     FROM vault_db.playlists",
+                    [],
+                );
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO main.playlist_tracks (playlist_id, position, num_id, added_at)
+                     SELECT playlist_id, position, num_id, added_at FROM vault_db.playlist_tracks",
+                    [],
+                );
+                let has_vault_tr: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM vault_db.sqlite_master WHERE type = 'table' AND name = 'lyrics_translations' LIMIT 1",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if has_vault_tr {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO main.lyrics_translations (num_id, target_lang, source_hash, tlyric, updated_at)
+                         SELECT num_id, target_lang, source_hash, tlyric, updated_at FROM vault_db.lyrics_translations",
+                        [],
+                    );
+                }
+                let has_vault_albums: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM vault_db.sqlite_master WHERE type = 'table' AND name = 'saved_albums' LIMIT 1",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if has_vault_albums {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO main.saved_albums (album_id, album_json, added_at)
+                         SELECT album_id, album_json, added_at FROM vault_db.saved_albums",
+                        [],
+                    );
+                }
+                let _ = conn.execute("DETACH DATABASE vault_db", []);
+
+                // Ensure any newly imported legacy playlists receive deterministic sync_uid
+                let missing_uids: Vec<(i64, String, String, i64)> = conn
+                    .prepare(
+                        "SELECT id, name, COALESCE(owner, 'me'), created_at
+                         FROM playlists
+                         WHERE id != 1 AND (sync_uid IS NULL OR sync_uid = '')",
+                    )
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                            .ok()
+                            .map(|rows| rows.filter_map(Result::ok).collect())
+                    })
+                    .unwrap_or_default();
+                for (pid, name, owner, created_at) in missing_uids {
+                    let uid = deterministic_legacy_sync_uid(&name, &owner, created_at);
+                    let _ = conn.execute(
+                        "UPDATE playlists SET sync_uid = ?1 WHERE id = ?2",
+                        params![uid, pid],
+                    );
+                }
+                let _ = conn.execute("DELETE FROM playlist_summary_cache", []);
+                Self::backfill_track_search_columns(&conn);
+                merged = true;
+            }
+        }
+        let _ = fs::remove_file(&temp_attach);
+        Ok(merged)
     }
 
 
@@ -4112,15 +5477,31 @@ impl Database {
         if trimmed.is_empty() {
             return;
         }
+        let now = now_ms();
         let Ok(conn) = self.conn.lock() else { return };
         if save {
+            let prev_tomb = tombstone_ts(&conn, "saved_album", trimmed);
+            let ts = now.max(prev_tomb.saturating_add(1));
+            clear_tombstone(&conn, "saved_album", trimmed);
             let serialized = serde_json::to_string(album_json).unwrap_or_else(|_| "{}".into());
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO saved_albums (album_id, album_json, added_at)
                  VALUES (?1, ?2, ?3)",
-                params![trimmed, serialized, now_ms()],
+                params![trimmed, serialized, ts],
             );
         } else {
+            let prev_added: i64 = conn
+                .query_row(
+                    "SELECT added_at FROM saved_albums WHERE album_id = ?1",
+                    params![trimmed],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let ts = now.max(prev_added.saturating_add(1));
+            record_tombstone(&conn, "saved_album", trimmed, ts);
             let _ = conn.execute(
                 "DELETE FROM saved_albums WHERE album_id = ?1",
                 params![trimmed],
@@ -5316,5 +6697,200 @@ mod tests {
         let _ = db.delete_playlist(p1);
         let _ = db.delete_playlist(p2);
         let _ = db.delete_playlist(p3);
+    }
+
+    fn make_remote_track(raw_id: &str, name: &str) -> TrackInput {
+        TrackInput {
+            id: raw_id.to_string(),
+            name: name.to_string(),
+            dt: 210_000,
+            artists: vec![ArtistItem {
+                id: json!(format!("ytm:artist_{}", raw_id)),
+                name: format!("Artist {}", raw_id),
+            }],
+            album: Some(AlbumItem {
+                id: json!(format!("ytm:album_{}", raw_id)),
+                name: format!("Album {}", raw_id),
+                pic_url: format!("https://example.com/{}.jpg", raw_id),
+            }),
+            source_url: Some(format!("https://music.youtube.com/watch?v={}", raw_id)),
+            source_type: Some("yt".to_string()),
+            track_no: Some(1),
+            disc_no: Some("1".to_string()),
+            audio_path: None,
+            storage_tier: None,
+            file_size: None,
+        }
+    }
+
+    #[test]
+    fn test_vault_v2_bidirectional_sync_no_id_collision_and_tombstones() {
+        let linux_db = TempTestDb::new("vault_linux");
+        let win_db = TempTestDb::new("vault_win");
+        let vault_dir = std::env::temp_dir().join(format!(
+            "oto-vault-ut-shared-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&vault_dir);
+
+        // 1. Linux creates playlists, tracks (including one cached on Linux), likes, albums, lyrics
+        let t1 = linux_db.upsert_track(&make_remote_track("yt:song_1", "Song One")).unwrap();
+        let t2 = linux_db.upsert_track(&make_remote_track("yt:song_2", "Song Two")).unwrap();
+        let t3 = linux_db.upsert_track(&make_remote_track("yt:song_3", "Song Three")).unwrap();
+        // Simulate local cached audio file on Linux only
+        let linux_audio_tmp = linux_db.dir.join(format!("{}.m4a", t1));
+        fs::write(&linux_audio_tmp, vec![7u8; 4096]).unwrap();
+        linux_db
+            .attach_audio_file(t1, &linux_audio_tmp, Some(210_000), true)
+            .unwrap();
+
+        let l_pl_a = linux_db.create_playlist("Linux Night Drive", "Late night", "").unwrap();
+        linux_db
+            .update_playlist_meta(l_pl_a, None, None, Some(true), Some("NIGHT,GROOVE"))
+            .unwrap();
+        linux_db.add_tracks_to_playlist_ordered(l_pl_a, &[t1, t2]).unwrap();
+        linux_db.like_track(t1, true).unwrap();
+        linux_db.like_track(t3, true).unwrap();
+        linux_db.save_album("ytm:album_keep", &json!({"id": "ytm:album_keep", "name": "Keep"}), true);
+        linux_db.save_lyrics(t1, "[00:01.00]Hello Linux", "[00:01.00]你好 Linux");
+
+        // 2. Simultaneously, Windows creates its own playlist (which also gets local SQLite id = 2!)
+        let t4 = win_db.upsert_track(&make_remote_track("yt:song_4", "Windows Song")).unwrap();
+        let w_pl_b = win_db.create_playlist("Windows Chill", "Gaming bgm", "").unwrap();
+        assert_eq!(l_pl_a, w_pl_b, "both fresh DBs assign local id=2; sync_uid must prevent collision");
+        win_db.add_track_to_playlist(w_pl_b, t4).unwrap();
+
+        // 3. Linux syncs metadata-only to shared vault, then Windows syncs, then Linux syncs back
+        let res_l1 = linux_db.sync_with_vault_dir(&vault_dir).expect("linux sync 1");
+        assert_eq!(res_l1["syncAudio"], json!(false));
+        assert!(vault_dir.join(VAULT_SYNC_MANIFEST_FILE).is_file());
+        assert!(!vault_dir.join("audio").exists(), "metadata-only sync must not create audio dir");
+
+        let res_w1 = win_db.sync_with_vault_dir(&vault_dir).expect("win sync 1");
+        assert_eq!(res_w1["mergedFromSnapshot"], json!(true));
+
+        let _res_l2 = linux_db.sync_with_vault_dir(&vault_dir).expect("linux sync 2");
+
+        // Both sides must now have BOTH playlists intact (plus Liked Songs = 3 total)
+        let l_pls = linux_db.list_playlists();
+        let w_pls = win_db.list_playlists();
+        assert_eq!(l_pls.len(), 3);
+        assert_eq!(w_pls.len(), 3);
+
+        // Verify Windows received Linux playlist metadata, tags, pin, tracks, likes, album, lyrics
+        let w_night = w_pls
+            .iter()
+            .find(|p| p["name"].as_str() == Some("Linux Night Drive"))
+            .expect("Windows should have Linux Night Drive");
+        assert_eq!(w_night["pinned"].as_bool(), Some(true));
+        let w_night_id = w_night["id"].as_i64().unwrap();
+        let w_night_detail = win_db.get_playlist_detail(w_night_id).unwrap();
+        let w_night_tids: Vec<i64> = w_night_detail["playlist"]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(w_night_tids, vec![t1, t2]);
+        assert!(win_db.get_liked_song_ids().contains(&t1));
+        assert!(win_db.get_liked_song_ids().contains(&t3));
+        assert!(win_db.is_album_saved("ytm:album_keep"));
+        assert!(win_db.get_cached_lyrics(t1).is_some());
+
+        // Verify OS audio_path isolation: Windows must NOT inherit Linux's /tmp/... path
+        let w_t1 = win_db.get_track_json(t1).unwrap();
+        assert_eq!(w_t1["storageTier"].as_str(), Some("none"));
+        assert!(w_t1["audioPath"].is_null());
+        // And Linux must STILL keep its own local library file intact
+        assert!(linux_db.get_cached_audio_path(t1).is_some());
+
+        // 4. Windows removes t2 from Linux Night Drive, renames it, unlikes t3, and deletes Windows Chill
+        win_db.remove_track_from_playlist(w_night_id, t2).unwrap();
+        win_db
+            .update_playlist_meta(w_night_id, Some("Night Drive (Edited on Win)"), None, None, None)
+            .unwrap();
+        win_db.like_track(t3, false).unwrap();
+        win_db.delete_playlist(w_pl_b).unwrap();
+
+        win_db.sync_with_vault_dir(&vault_dir).expect("win sync 2");
+        linux_db.sync_with_vault_dir(&vault_dir).expect("linux sync 3");
+
+        // Linux must reflect Windows' deletion, rename, unlike, and playlist deletion without resurrection
+        let l_pls_after = linux_db.list_playlists();
+        assert_eq!(l_pls_after.len(), 2, "Windows Chill should be deleted on Linux too");
+        let l_night_after = l_pls_after
+            .iter()
+            .find(|p| p["id"].as_i64() == Some(l_pl_a))
+            .unwrap();
+        assert_eq!(l_night_after["name"].as_str(), Some("Night Drive (Edited on Win)"));
+        let l_night_detail = linux_db.get_playlist_detail(l_pl_a).unwrap();
+        let l_night_tids: Vec<i64> = l_night_detail["playlist"]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(l_night_tids, vec![t1], "t2 must stay removed on Linux");
+        assert!(!linux_db.get_liked_song_ids().contains(&t3), "t3 unlike must propagate");
+
+        // 5. Linux re-adds t2 later; Windows must receive t2 back cleanly (tombstone cleared by newer add)
+        linux_db.add_track_to_playlist(l_pl_a, t2).unwrap();
+        linux_db.sync_with_vault_dir(&vault_dir).expect("linux sync 4");
+        win_db.sync_with_vault_dir(&vault_dir).expect("win sync 3");
+
+        let w_night_readded = win_db.get_playlist_detail(w_night_id).unwrap();
+        let w_tids_readded: Vec<i64> = w_night_readded["playlist"]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_i64().unwrap())
+            .collect();
+        assert!(w_tids_readded.contains(&t1) && w_tids_readded.contains(&t2));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn test_vault_legacy_snapshot_fallback_merges_playlists_and_lyrics() {
+        let src_db = TempTestDb::new("vault_legacy_src");
+        let dst_db = TempTestDb::new("vault_legacy_dst");
+        let vault_dir = std::env::temp_dir().join(format!(
+            "oto-vault-ut-legacy-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&vault_dir);
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let t1 = src_db.upsert_track(&make_remote_track("yt:legacy_1", "Legacy Track")).unwrap();
+        let pid = src_db.create_playlist("Legacy Mix", "From old snapshot", "").unwrap();
+        src_db.add_track_to_playlist(pid, t1).unwrap();
+        src_db.save_lyrics(t1, "[00:00.00]Legacy lyrics", "");
+
+        // Export an old-style library.snapshot.db (without vault_sync_v2.json)
+        let snap_path = vault_dir.join("library.snapshot.db");
+        {
+            let conn = src_db.conn.lock().unwrap();
+            let snap_str = snap_path.to_string_lossy().to_string();
+            conn.execute("VACUUM INTO ?1", params![snap_str]).unwrap();
+        }
+        assert!(!vault_dir.join(VAULT_SYNC_MANIFEST_FILE).exists());
+
+        // Destination DB syncs and must import BOTH lyrics and playlists (fixing the old `plain` bug!)
+        let res = dst_db.sync_with_vault_dir(&vault_dir).expect("legacy fallback sync");
+        assert_eq!(res["mergedFromSnapshot"], json!(true));
+        assert!(vault_dir.join(VAULT_SYNC_MANIFEST_FILE).is_file());
+
+        let dst_pls = dst_db.list_playlists();
+        let imported = dst_pls
+            .iter()
+            .find(|p| p["name"].as_str() == Some("Legacy Mix"))
+            .expect("Legacy Mix playlist must be merged from legacy snapshot");
+        let detail = dst_db.get_playlist_detail(imported["id"].as_i64().unwrap()).unwrap();
+        assert_eq!(detail["playlist"]["tracks"].as_array().unwrap().len(), 1);
+        assert!(dst_db.get_cached_lyrics(t1).is_some());
+
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

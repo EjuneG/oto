@@ -30,6 +30,8 @@ static SEARCH_IN_FLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<Option<V
     OnceLock::new();
 static LYRIC_IN_FLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Value>>>>> =
     OnceLock::new();
+static LYRIC_TRANSLATE_IN_FLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Value>>>>> =
+    OnceLock::new();
 
 pub fn build_client(proxy_uri: Option<&str>) -> Client {
     build_client_with_timeout(proxy_uri, 15)
@@ -3218,6 +3220,777 @@ fn format_lyric_response(lrc: &str, tlyric: &str) -> Value {
     })
 }
 
+fn format_lyric_response_with_meta(
+    lrc: &str,
+    tlyric: &str,
+    target_lang: &str,
+    source: &str,
+    needs_translation: bool,
+    translation_error: bool,
+) -> Value {
+    json!({
+        "code": 200,
+        "lrc": { "version": 1, "lyric": lrc },
+        "tlyric": { "version": 1, "lyric": tlyric },
+        "romalrc": { "version": 1, "lyric": "" },
+        "translationLang": target_lang,
+        "translationSource": source,
+        "needsTranslation": needs_translation,
+        "translationError": translation_error
+    })
+}
+
+// ----------------------------------------------------------------------------
+// On-Demand Lyric Translation (Free Google Translate + SQLite Persistent Cache)
+// ----------------------------------------------------------------------------
+
+const LYRIC_SAME_LANG_SENTINEL: &str = "__oto_same_lang__";
+const TRANSLATE_MAX_LINES_PER_BATCH: usize = 24;
+const TRANSLATE_MAX_BYTES_PER_BATCH: usize = 1400;
+
+pub fn normalize_lyric_target_lang(raw: &str) -> String {
+    let trimmed = raw.trim().replace('_', "-");
+    if trimmed.is_empty() {
+        return "zh-CN".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" => "zh-CN".to_string(),
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => "zh-TW".to_string(),
+        "en" => "en".to_string(),
+        "ja" | "jp" => "ja".to_string(),
+        "ko" | "kr" => "ko".to_string(),
+        "fr" => "fr".to_string(),
+        "de" => "de".to_string(),
+        "es" => "es".to_string(),
+        "ru" => "ru".to_string(),
+        "pt" => "pt".to_string(),
+        "it" => "it".to_string(),
+        _ => {
+            if let Some((prefix, _)) = lower.split_once('-') {
+                match prefix {
+                    "en" | "ja" | "ko" | "fr" | "de" | "es" | "ru" | "pt" | "it" => {
+                        return prefix.to_string();
+                    }
+                    _ => {}
+                }
+            }
+            let valid = lower.len() >= 2
+                && lower.len() <= 10
+                && lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if valid {
+                trimmed
+            } else {
+                "zh-CN".to_string()
+            }
+        }
+    }
+}
+
+fn hash_lyric_source(lrc: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in lrc.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSourceLine {
+    timestamps: Vec<String>,
+    text: String,
+    translatable: bool,
+}
+
+fn parse_leading_lrc_timestamps(line: &str) -> (Vec<String>, &str) {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut stamps = Vec::new();
+
+    while pos < bytes.len() && bytes[pos] == b'[' {
+        let Some(rel_end) = line[pos + 1..].find(']') else {
+            break;
+        };
+        let end = pos + 1 + rel_end;
+        let inner = &line[pos + 1..end];
+        if let Some(norm) = normalize_lrc_timestamp_inner(inner) {
+            stamps.push(norm);
+            pos = end + 1;
+        } else {
+            break;
+        }
+    }
+
+    (stamps, &line[pos..])
+}
+
+fn normalize_lrc_timestamp_inner(inner: &str) -> Option<String> {
+    let (min_str, rest) = inner.split_once(':')?;
+    if min_str.is_empty() || !min_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (sec_str, ms_opt) = if let Some((s, m)) = rest.split_once('.') {
+        (s, Some(m))
+    } else if let Some((s, m)) = rest.split_once(':') {
+        (s, Some(m))
+    } else {
+        (rest, None)
+    };
+    if sec_str.is_empty() || !sec_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms_digits = if let Some(m) = ms_opt {
+        if !m.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        m
+    } else {
+        ""
+    };
+
+    let min_pad = if min_str.len() < 2 {
+        format!("{:0>2}", min_str)
+    } else {
+        min_str.to_string()
+    };
+    let sec_pad = if sec_str.len() < 2 {
+        format!("{:0>2}", sec_str)
+    } else {
+        sec_str.to_string()
+    };
+    let mut valid_ms = ms_digits.to_string();
+    while valid_ms.len() < 2 {
+        valid_ms.push('0');
+    }
+    valid_ms.truncate(2);
+
+    Some(format!("[{}:{}.{}]", min_pad, sec_pad, valid_ms))
+}
+
+fn is_lrc_meta_tag_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return false;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let Some((tag, _)) = inner.split_once(':') else {
+        return false;
+    };
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_skippable_lyric_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "//" || trimmed == "纯音乐，请欣赏" {
+        return true;
+    }
+    if !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let credit_prefixes = [
+        "作词:",
+        "作词：",
+        "作曲:",
+        "作曲：",
+        "编曲:",
+        "编曲：",
+        "制作人:",
+        "制作人：",
+        "混音:",
+        "混音：",
+        "母带:",
+        "母带：",
+        "和声:",
+        "和声：",
+        "词:",
+        "词：",
+        "曲:",
+        "曲：",
+        "lyrics by:",
+        "composed by:",
+        "produced by:",
+        "arranged by:",
+    ];
+    if credit_prefixes.iter().any(|p| lower.starts_with(p)) && trimmed.chars().count() <= 48 {
+        return true;
+    }
+    false
+}
+
+fn parse_lrc_for_translation(lrc: &str) -> (bool, Vec<ParsedSourceLine>) {
+    let mut synced_lines = Vec::new();
+    for raw_line in lrc.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (stamps, rest) = parse_leading_lrc_timestamps(trimmed);
+        if !stamps.is_empty() {
+            let content = rest.trim();
+            if content.is_empty() {
+                continue;
+            }
+            synced_lines.push(ParsedSourceLine {
+                timestamps: stamps,
+                text: content.to_string(),
+                translatable: !is_skippable_lyric_text(content),
+            });
+        }
+    }
+
+    if synced_lines.len() >= 2 {
+        return (true, synced_lines);
+    }
+
+    // Plain-text fallback matching frontend `parseLyric(..., { allowPlainFallback: true })`
+    let mut plain_lines = Vec::new();
+    for raw_line in lrc.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || is_lrc_meta_tag_line(trimmed) {
+            continue;
+        }
+        let (_, rest) = parse_leading_lrc_timestamps(trimmed);
+        let content = rest.trim();
+        if content.is_empty() {
+            continue;
+        }
+        plain_lines.push(ParsedSourceLine {
+            timestamps: Vec::new(),
+            text: content.to_string(),
+            translatable: !is_skippable_lyric_text(content),
+        });
+    }
+
+    if plain_lines.len() > synced_lines.len() {
+        (false, plain_lines)
+    } else if !synced_lines.is_empty() {
+        (true, synced_lines)
+    } else {
+        (false, plain_lines)
+    }
+}
+
+#[derive(Default)]
+struct ScriptCounts {
+    han: usize,
+    kana: usize,
+    hangul: usize,
+    latin: usize,
+    other_alpha: usize,
+}
+
+impl ScriptCounts {
+    fn add_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            match ch {
+                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' => {
+                    self.han += 1;
+                }
+                '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => {
+                    self.kana += 1;
+                }
+                '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                    self.hangul += 1;
+                }
+                'a'..='z' | 'A'..='Z' | '\u{00C0}'..='\u{024F}' => {
+                    self.latin += 1;
+                }
+                c if c.is_alphabetic() => {
+                    self.other_alpha += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.han + self.kana + self.hangul + self.latin + self.other_alpha
+    }
+
+    fn matches_target_lang(&self, target_lang: &str) -> bool {
+        let total = self.total();
+        if total == 0 {
+            return true;
+        }
+        match target_lang {
+            "zh-CN" | "zh-TW" => {
+                // Avoid misclassifying Japanese kanji-heavy lyrics as Chinese by requiring near-zero kana
+                self.han * 100 >= total * 55
+                    && self.kana * 100 < total * 2
+                    && self.hangul * 100 < total * 2
+            }
+            "ja" => self.kana * 100 >= total * 15,
+            "ko" => self.hangul * 100 >= total * 30,
+            _ => false,
+        }
+    }
+}
+
+fn is_already_bilingual_synced(lines: &[ParsedSourceLine], target_lang: &str) -> bool {
+    let mut by_ts: HashMap<&str, Vec<&str>> = HashMap::new();
+    for line in lines {
+        if !line.translatable {
+            continue;
+        }
+        for ts in &line.timestamps {
+            by_ts.entry(ts.as_str()).or_default().push(line.text.as_str());
+        }
+    }
+    let mut dup_total = 0usize;
+    let mut dup_with_target = 0usize;
+    for texts in by_ts.values() {
+        if texts.len() >= 2 {
+            dup_total += 1;
+            let has_target = texts.iter().any(|t| {
+                let mut sc = ScriptCounts::default();
+                sc.add_text(t);
+                sc.total() > 0 && sc.matches_target_lang(target_lang)
+            });
+            if has_target {
+                dup_with_target += 1;
+            }
+        }
+    }
+    dup_total >= 4 && dup_with_target * 2 >= dup_total
+}
+
+fn should_skip_translation_local(
+    is_synced: bool,
+    lines: &[ParsedSourceLine],
+    target_lang: &str,
+) -> bool {
+    let mut counts = ScriptCounts::default();
+    let mut translatable_count = 0usize;
+    for line in lines {
+        if line.translatable {
+            translatable_count += 1;
+            counts.add_text(&line.text);
+        }
+    }
+    if translatable_count == 0 || counts.total() == 0 {
+        return true;
+    }
+    if is_synced && is_already_bilingual_synced(lines, target_lang) {
+        return true;
+    }
+    counts.matches_target_lang(target_lang)
+}
+
+fn detected_lang_matches_target(detected: &str, target_lang: &str) -> bool {
+    let d = normalize_lyric_target_lang(detected);
+    if d == target_lang {
+        return true;
+    }
+    // Treat Simplified/Traditional Chinese as same family to avoid redundant Chinese-to-Chinese rows
+    matches!(
+        (d.as_str(), target_lang),
+        ("zh-CN" | "zh-TW", "zh-CN" | "zh-TW")
+    )
+}
+
+fn norm_compare_line(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn parse_google_translate_response(data: &Value) -> Option<(String, Option<String>)> {
+    let segments = data.get(0)?.as_array()?;
+    let mut out = String::new();
+    for seg in segments {
+        if let Some(part) = seg.get(0).and_then(|v| v.as_str()) {
+            out.push_str(part);
+        }
+    }
+    let detected = data
+        .get(2)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((out, detected))
+}
+
+async fn request_google_translate_raw(
+    client: &Client,
+    text: &str,
+    target_lang: &str,
+) -> Option<(String, Option<String>)> {
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t",
+        urlencoding::encode(target_lang)
+    );
+    let resp = client
+        .post(&url)
+        .form(&[("q", text)])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data = resp.json::<Value>().await.ok()?;
+    parse_google_translate_response(&data)
+}
+
+async fn translate_chunk_with_clients(
+    direct_client: &Client,
+    proxy_client: Option<&Client>,
+    text: &str,
+    target_lang: &str,
+) -> Option<(String, Option<String>)> {
+    if let Some(p_client) = proxy_client {
+        if let Some(res) = request_google_translate_raw(p_client, text, target_lang).await {
+            return Some(res);
+        }
+    }
+    request_google_translate_raw(direct_client, text, target_lang).await
+}
+
+enum BatchTranslateOutcome {
+    Translated(HashMap<String, String>),
+    SameLanguage,
+    NetworkError,
+}
+
+async fn translate_unique_lines_google(
+    unique_lines: &[String],
+    target_lang: &str,
+) -> BatchTranslateOutcome {
+    if unique_lines.is_empty() {
+        return BatchTranslateOutcome::SameLanguage;
+    }
+
+    let direct_client = build_direct_client(8);
+    let proxy_uri = resolve_proxy(None).await;
+    let proxy_client = proxy_uri
+        .as_deref()
+        .map(|p| build_client_with_timeout(Some(p), 8));
+
+    let mut queue: std::collections::VecDeque<Vec<String>> = std::collections::VecDeque::new();
+    let mut cur_batch: Vec<String> = Vec::new();
+    let mut cur_bytes = 0usize;
+
+    for line in unique_lines {
+        let line_bytes = line.len() + 1;
+        if !cur_batch.is_empty()
+            && (cur_batch.len() >= TRANSLATE_MAX_LINES_PER_BATCH
+                || cur_bytes + line_bytes > TRANSLATE_MAX_BYTES_PER_BATCH)
+        {
+            queue.push_back(std::mem::take(&mut cur_batch));
+            cur_bytes = 0;
+        }
+        cur_batch.push(line.clone());
+        cur_bytes += line_bytes;
+    }
+    if !cur_batch.is_empty() {
+        queue.push_back(cur_batch);
+    }
+
+    let mut translated_map: HashMap<String, String> = HashMap::with_capacity(unique_lines.len());
+    let mut checked_first_batch = false;
+
+    while let Some(chunk) = queue.pop_front() {
+        let joined = chunk.join("\n");
+        let Some((raw_translated, detected_opt)) = translate_chunk_with_clients(
+            &direct_client,
+            proxy_client.as_ref(),
+            &joined,
+            target_lang,
+        )
+        .await
+        else {
+            return BatchTranslateOutcome::NetworkError;
+        };
+
+        let parts: Vec<String> = raw_translated
+            .replace("\r\n", "\n")
+            .split('\n')
+            .map(|s| s.trim().to_string())
+            .collect();
+
+        // Early-exit when Google identifies the entire first batch as already in the target language
+        if !checked_first_batch {
+            checked_first_batch = true;
+            if let Some(ref detected) = detected_opt {
+                if detected_lang_matches_target(detected, target_lang) && chunk.len() >= 3 {
+                    let same_count = chunk
+                        .iter()
+                        .zip(parts.iter())
+                        .filter(|(src, dst)| norm_compare_line(src) == norm_compare_line(dst))
+                        .count();
+                    if same_count * 2 >= chunk.len() {
+                        return BatchTranslateOutcome::SameLanguage;
+                    }
+                }
+            }
+        }
+
+        if parts.len() == chunk.len() {
+            for (src, dst) in chunk.into_iter().zip(parts.into_iter()) {
+                translated_map.insert(src, dst);
+            }
+        } else if chunk.len() > 1 {
+            // Split in half to guarantee 1:1 timestamp/line alignment without drift
+            let mid = chunk.len() / 2;
+            let right = chunk[mid..].to_vec();
+            let left = chunk[..mid].to_vec();
+            queue.push_front(right);
+            queue.push_front(left);
+        } else if let Some(src) = chunk.into_iter().next() {
+            let merged = parts
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            translated_map.insert(src, merged);
+        }
+    }
+
+    BatchTranslateOutcome::Translated(translated_map)
+}
+
+fn build_translated_lrc(
+    is_synced: bool,
+    lines: &[ParsedSourceLine],
+    translated_map: &HashMap<String, String>,
+) -> String {
+    let mut out_lines = Vec::new();
+    let mut meaningful_count = 0usize;
+
+    for line in lines {
+        let translated = if line.translatable {
+            translated_map
+                .get(&line.text)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && norm_compare_line(s) != norm_compare_line(&line.text))
+        } else {
+            None
+        };
+
+        if is_synced {
+            if let Some(tr) = translated {
+                meaningful_count += 1;
+                for ts in &line.timestamps {
+                    out_lines.push(format!("{}{}", ts, tr));
+                }
+            }
+        } else if let Some(tr) = translated {
+            meaningful_count += 1;
+            out_lines.push(tr.to_string());
+        } else {
+            // Preserve exact 1:1 row index for unsynced plain lyrics; frontend treats "//" as no translation
+            out_lines.push("//".to_string());
+        }
+    }
+
+    if meaningful_count == 0 {
+        String::new()
+    } else {
+        out_lines.join("\n")
+    }
+}
+
+pub async fn fetch_lyrics_for_lang(
+    db: &Database,
+    num_id: i64,
+    target_lang: Option<&str>,
+) -> Value {
+    let base = fetch_lyrics(db, num_id).await;
+    let Some(raw_lang) = target_lang.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return base;
+    };
+
+    let norm_lang = normalize_lyric_target_lang(raw_lang);
+    let lrc = base
+        .pointer("/lrc/lyric")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let native_tlyric = base
+        .pointer("/tlyric/lyric")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if lrc.trim().is_empty() {
+        return format_lyric_response_with_meta("", "", &norm_lang, "none", false, false);
+    }
+
+    // Prefer existing human/provider Chinese translation when targeting Simplified Chinese
+    if norm_lang == "zh-CN" && !native_tlyric.trim().is_empty() {
+        return format_lyric_response_with_meta(
+            lrc,
+            native_tlyric,
+            &norm_lang,
+            "native",
+            false,
+            false,
+        );
+    }
+
+    let source_hash = hash_lyric_source(lrc);
+    if let Some(cached_tr) = db.get_cached_lyric_translation(num_id, &norm_lang, &source_hash) {
+        if cached_tr == LYRIC_SAME_LANG_SENTINEL {
+            return format_lyric_response_with_meta(
+                lrc,
+                "",
+                &norm_lang,
+                "same_lang",
+                false,
+                false,
+            );
+        }
+        return format_lyric_response_with_meta(
+            lrc,
+            &cached_tr,
+            &norm_lang,
+            "cache",
+            false,
+            false,
+        );
+    }
+
+    let (is_synced, parsed_lines) = parse_lrc_for_translation(lrc);
+    if should_skip_translation_local(is_synced, &parsed_lines, &norm_lang) {
+        return format_lyric_response_with_meta(lrc, "", &norm_lang, "same_lang", false, false);
+    }
+
+    // Return original lyrics immediately without blocking on external translation HTTP
+    format_lyric_response_with_meta(lrc, "", &norm_lang, "pending", true, false)
+}
+
+pub async fn translate_lyrics(db: &Database, num_id: i64, target_lang: &str) -> Value {
+    let norm_lang = normalize_lyric_target_lang(target_lang);
+
+    let (lrc, native_tlyric) = match db.get_cached_lyrics(num_id) {
+        Some((lrc, tlyric)) if !lrc.trim().is_empty() => {
+            (lrc, sanitize_tlyric_out(&tlyric).to_string())
+        }
+        _ => {
+            let fetched = fetch_lyrics(db, num_id).await;
+            let lrc = fetched
+                .pointer("/lrc/lyric")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tlyric = fetched
+                .pointer("/tlyric/lyric")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (lrc, tlyric)
+        }
+    };
+
+    if lrc.trim().is_empty() {
+        return format_lyric_response_with_meta("", "", &norm_lang, "none", false, false);
+    }
+
+    if norm_lang == "zh-CN" && !native_tlyric.trim().is_empty() {
+        return format_lyric_response_with_meta(
+            &lrc,
+            &native_tlyric,
+            &norm_lang,
+            "native",
+            false,
+            false,
+        );
+    }
+
+    let source_hash = hash_lyric_source(&lrc);
+    if let Some(cached_tr) = db.get_cached_lyric_translation(num_id, &norm_lang, &source_hash) {
+        if cached_tr == LYRIC_SAME_LANG_SENTINEL {
+            return format_lyric_response_with_meta(
+                &lrc,
+                "",
+                &norm_lang,
+                "same_lang",
+                false,
+                false,
+            );
+        }
+        return format_lyric_response_with_meta(
+            &lrc,
+            &cached_tr,
+            &norm_lang,
+            "cache",
+            false,
+            false,
+        );
+    }
+
+    let sf_key = format!(
+        "{}::lrc_tr:{}:{}:{}",
+        db.base_dir.to_string_lossy(),
+        num_id,
+        norm_lang,
+        source_hash
+    );
+    match acquire_inflight(&LYRIC_TRANSLATE_IN_FLIGHT, sf_key) {
+        InFlightSlot::Leader(guard) => {
+            let result =
+                translate_lyrics_uncached(db, num_id, &lrc, &norm_lang, &source_hash).await;
+            guard.finish(result.clone());
+            result
+        }
+        InFlightSlot::Follower(mut rx) => {
+            if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+            }
+            translate_lyrics_uncached(db, num_id, &lrc, &norm_lang, &source_hash).await
+        }
+    }
+}
+
+async fn translate_lyrics_uncached(
+    db: &Database,
+    num_id: i64,
+    lrc: &str,
+    norm_lang: &str,
+    source_hash: &str,
+) -> Value {
+    let (is_synced, parsed_lines) = parse_lrc_for_translation(lrc);
+    if should_skip_translation_local(is_synced, &parsed_lines, norm_lang) {
+        db.save_lyric_translation(num_id, norm_lang, source_hash, LYRIC_SAME_LANG_SENTINEL);
+        return format_lyric_response_with_meta(lrc, "", norm_lang, "same_lang", false, false);
+    }
+
+    // Deduplicate identical chorus lines to cut latency & guarantee consistent wording
+    let mut seen = std::collections::HashSet::new();
+    let mut unique_lines = Vec::new();
+    for line in &parsed_lines {
+        if line.translatable && seen.insert(line.text.clone()) {
+            unique_lines.push(line.text.clone());
+        }
+    }
+
+    match translate_unique_lines_google(&unique_lines, norm_lang).await {
+        BatchTranslateOutcome::SameLanguage => {
+            db.save_lyric_translation(num_id, norm_lang, source_hash, LYRIC_SAME_LANG_SENTINEL);
+            format_lyric_response_with_meta(lrc, "", norm_lang, "same_lang", false, false)
+        }
+        BatchTranslateOutcome::NetworkError => {
+            // Never persist negative cache on transient network errors so user can retry
+            format_lyric_response_with_meta(lrc, "", norm_lang, "error", false, true)
+        }
+        BatchTranslateOutcome::Translated(map) => {
+            let built = build_translated_lrc(is_synced, &parsed_lines, &map);
+            if built.is_empty() {
+                db.save_lyric_translation(num_id, norm_lang, source_hash, LYRIC_SAME_LANG_SENTINEL);
+                format_lyric_response_with_meta(lrc, "", norm_lang, "same_lang", false, false)
+            } else {
+                db.save_lyric_translation(num_id, norm_lang, source_hash, &built);
+                format_lyric_response_with_meta(lrc, &built, norm_lang, "google", false, false)
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // YouTube Direct & Bilibili Direct
 // ----------------------------------------------------------------------------
@@ -3692,5 +4465,127 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn lyric_translation_normalization_and_script_detection() {
+        assert_eq!(normalize_lyric_target_lang(""), "zh-CN");
+        assert_eq!(normalize_lyric_target_lang("zh_cn"), "zh-CN");
+        assert_eq!(normalize_lyric_target_lang("zh-Hans"), "zh-CN");
+        assert_eq!(normalize_lyric_target_lang("zh-TW"), "zh-TW");
+        assert_eq!(normalize_lyric_target_lang("en-US"), "en");
+        assert_eq!(normalize_lyric_target_lang("jp"), "ja");
+        assert_eq!(normalize_lyric_target_lang("kr"), "ko");
+
+        // Chinese lyrics -> skip when targeting zh-CN, translate when targeting en
+        let zh_lrc = "[00:01.00]窗外的麻雀在电线杆上多嘴\n[00:05.00]你说这一句很有夏天的感觉\n";
+        let (synced, zh_lines) = parse_lrc_for_translation(zh_lrc);
+        assert!(synced);
+        assert!(should_skip_translation_local(synced, &zh_lines, "zh-CN"));
+        assert!(!should_skip_translation_local(synced, &zh_lines, "en"));
+
+        // Japanese kanji-heavy lyrics MUST NOT be skipped when targeting zh-CN
+        let ja_lrc = "[00:01.00]夢ならばどれほどよかったでしょう\n[00:05.00]未だにあなたのことを夢にみる\n";
+        let (ja_synced, ja_lines) = parse_lrc_for_translation(ja_lrc);
+        assert!(ja_synced);
+        assert!(!should_skip_translation_local(ja_synced, &ja_lines, "zh-CN"));
+        assert!(should_skip_translation_local(ja_synced, &ja_lines, "ja"));
+
+        // Korean lyrics -> skip for ko, translate for zh-CN
+        let ko_lrc = "[00:01.00]사랑을 했다 우리가 만나\n[00:05.00]지우지 못할 추억이 됐다\n";
+        let (ko_synced, ko_lines) = parse_lrc_for_translation(ko_lrc);
+        assert!(!should_skip_translation_local(ko_synced, &ko_lines, "zh-CN"));
+        assert!(should_skip_translation_local(ko_synced, &ko_lines, "ko"));
+    }
+
+    #[test]
+    fn lyric_translation_reconstructs_synced_and_plain_lyrics() {
+        // Multi-timestamp synced LRC with credits skipped & timestamps normalized
+        let lrc = "[0:01.5]作词：Someone\n[00:05.123][01:05.123]Hello world\n[00:10.00]Good night\n";
+        let (synced, lines) = parse_lrc_for_translation(lrc);
+        assert!(synced);
+        let mut map = HashMap::new();
+        map.insert("Hello world".to_string(), "你好世界".to_string());
+        map.insert("Good night".to_string(), "晚安".to_string());
+        let built = build_translated_lrc(synced, &lines, &map);
+        assert_eq!(
+            built,
+            "[00:05.12]你好世界\n[01:05.12]你好世界\n[00:10.00]晚安"
+        );
+
+        // Plain unsynced lyrics keep strict line count with "//" placeholder
+        let plain = "[ti:Demo]\nHello world\n♪\nGood night\n";
+        let (is_synced, plain_lines) = parse_lrc_for_translation(plain);
+        assert!(!is_synced);
+        assert_eq!(plain_lines.len(), 3);
+        let built_plain = build_translated_lrc(is_synced, &plain_lines, &map);
+        assert_eq!(built_plain, "你好世界\n//\n晚安");
+    }
+
+    #[test]
+    fn lyric_translation_sqlite_cache_invalidates_on_source_hash_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "oto_lrc_tr_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::init_at(dir.clone()).expect("open db");
+        let h1 = hash_lyric_source("[00:01.00]Hello\n[00:02.00]World");
+        let h2 = hash_lyric_source("[00:01.00]Hello edited\n[00:02.00]World");
+        db.save_lyric_translation(42, "zh-CN", &h1, "[00:01.00]你好\n[00:02.00]世界");
+        assert_eq!(
+            db.get_cached_lyric_translation(42, "zh-CN", &h1).as_deref(),
+            Some("[00:01.00]你好\n[00:02.00]世界")
+        );
+        assert_eq!(db.get_cached_lyric_translation(42, "zh-CN", &h2), None);
+        assert_eq!(db.get_cached_lyric_translation(42, "ja", &h1), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_for_lang_respects_native_cache_and_pending_states() {
+        let dir = std::env::temp_dir().join(format!(
+            "oto_lrc_lang_flow_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::init_at(dir.clone()).expect("open db");
+
+        // 1. Track with native Chinese translation: zh-CN prefers native, ja marks pending
+        let en_lrc = "[00:01.00]Hello world\n[00:05.00]Good night\n";
+        let native_zh = "[00:01.00]你好世界\n[00:05.00]晚安\n";
+        db.save_lyrics(101, en_lrc, native_zh);
+
+        let res_zh = fetch_lyrics_for_lang(&db, 101, Some("zh-CN")).await;
+        assert_eq!(res_zh["translationSource"], "native");
+        assert_eq!(res_zh["needsTranslation"], false);
+        assert_eq!(res_zh["tlyric"]["lyric"], native_zh);
+
+        let res_ja_pending = fetch_lyrics_for_lang(&db, 101, Some("ja")).await;
+        assert_eq!(res_ja_pending["translationSource"], "pending");
+        assert_eq!(res_ja_pending["needsTranslation"], true);
+        assert_eq!(res_ja_pending["tlyric"]["lyric"], "");
+
+        // 2. After caching ja translation, fetch_lyrics_for_lang returns cached immediately
+        let hash = hash_lyric_source(en_lrc);
+        let ja_tr = "[00:01.00]こんにちは世界\n[00:05.00]おやすみ\n";
+        db.save_lyric_translation(101, "ja", &hash, ja_tr);
+        let res_ja_cached = fetch_lyrics_for_lang(&db, 101, Some("ja")).await;
+        assert_eq!(res_ja_cached["translationSource"], "cache");
+        assert_eq!(res_ja_cached["needsTranslation"], false);
+        assert_eq!(res_ja_cached["tlyric"]["lyric"], ja_tr);
+
+        // 3. Chinese track targeting zh-CN skips translation immediately
+        let zh_lrc = "[00:01.00]窗外的麻雀在电线杆上多嘴\n[00:05.00]你说这一句很有夏天的感觉\n";
+        db.save_lyrics(102, zh_lrc, "");
+        let res_same = fetch_lyrics_for_lang(&db, 102, Some("zh-CN")).await;
+        assert_eq!(res_same["translationSource"], "same_lang");
+        assert_eq!(res_same["needsTranslation"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

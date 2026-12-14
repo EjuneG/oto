@@ -587,7 +587,30 @@ async fn ipc_invoke(
             Ok(json!({ "ok": true }))
         }
         "vault:status" => Ok(state.db.get_vault_status()),
+        "vault:config" => {
+            if let Some(payload) = args.first() {
+                if let Some(sync_audio) = payload.get("syncAudio").and_then(|v| v.as_bool()) {
+                    state.db.set_vault_sync_audio(sync_audio);
+                }
+                if let Some(raw_dir) = payload.get("vaultDir").and_then(|v| v.as_str()) {
+                    let trimmed = raw_dir.trim();
+                    if trimmed.is_empty() {
+                        state.db.clear_vault_dir();
+                    } else {
+                        state.db.set_kv("vault_dir", trimmed);
+                    }
+                }
+            }
+            Ok(state.db.get_vault_status())
+        }
         "vault:sync" => {
+            if let Some(sync_audio) = args
+                .first()
+                .and_then(|v| v.get("syncAudio"))
+                .and_then(|v| v.as_bool())
+            {
+                state.db.set_vault_sync_audio(sync_audio);
+            }
             let dir_opt = args
                 .first()
                 .and_then(|v| v.get("vaultDir"))
@@ -882,7 +905,19 @@ pub async fn handle_api_request_with_source(
         "/lyric" => {
             let id_str = param_str(&params, "id");
             let num_id = to_num_id(&id_str);
-            Ok(providers::fetch_lyrics(db, num_id).await)
+            let lang_str = param_str(&params, "lang");
+            let lang_opt = if lang_str.trim().is_empty() {
+                None
+            } else {
+                Some(lang_str.as_str())
+            };
+            Ok(providers::fetch_lyrics_for_lang(db, num_id, lang_opt).await)
+        }
+        "/lyric/translate" => {
+            let id_str = param_str(&params, "id");
+            let num_id = to_num_id(&id_str);
+            let lang_str = param_str(&params, "lang");
+            Ok(providers::translate_lyrics(db, num_id, &lang_str).await)
         }
         "/cloudsearch" | "/search" => {
             let keywords = param_str(&params, "keywords");
@@ -1090,15 +1125,15 @@ pub fn run() {
                 streaming::cleanup_staging_dir(&staging_base);
             });
             stream_resolver::prewarm_visitor_data();
-            // Auto-merge from Cloud Vault snapshot on startup if a configured/detected Vault exists
+            // Auto-merge from Cloud Vault manifest/snapshot on startup if a configured/detected Vault exists
             let boot_db = Arc::clone(&db);
             let boot_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(vault_dir) = boot_db.resolve_vault_dir() {
-                    if vault_dir.join("library.snapshot.db").is_file() {
-                        if boot_db.sync_with_vault_dir(&vault_dir).is_ok() {
-                            let _ = boot_app.emit("library:refresh", json!({}));
-                        }
+                    let has_vault_state = vault_dir.join(db::VAULT_SYNC_MANIFEST_FILE).is_file()
+                        || vault_dir.join("library.snapshot.db").is_file();
+                    if has_vault_state && boot_db.sync_with_vault_dir(&vault_dir).is_ok() {
+                        let _ = boot_app.emit("library:refresh", json!({}));
                     }
                 }
             });
@@ -1206,6 +1241,17 @@ pub fn run() {
             if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                 if let Some(st) = app_handle.try_state::<AppState>() {
                     st.player_state_persister.flush(&st.db);
+                    // On clean exit, push lightweight metadata-only vault sync once so dual-boot
+                    // edits are immediately available on the other OS without blocking on audio copies.
+                    static EXIT_VAULT_SYNCED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !EXIT_VAULT_SYNCED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(vault_dir) = st.db.configured_vault_dir() {
+                            if vault_dir.is_dir() {
+                                let _ = st.db.sync_with_vault_dir_with_options(&vault_dir, false);
+                            }
+                        }
+                    }
                 }
             }
         });

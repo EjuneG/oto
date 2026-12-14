@@ -56,6 +56,15 @@
         </div>
         <div class="lyrics-actions">
           <button
+            v-if="!noLyric"
+            class="action-btn translate-toggle-btn mono-stamp"
+            :class="{ active: showLyricsTranslation, loading: translating }"
+            :title="$t('lyrics.toggleTranslation')"
+            @click="toggleTranslationSetting"
+          >
+            译
+          </button>
+          <button
             class="action-btn"
             :title="$t('player.like')"
             @click="likeATrack(player.currentTrack.id)"
@@ -88,6 +97,17 @@
       <!-- Region label, sits like a silkscreen tag -->
       <div class="lyrics-region">
         <span class="region-label region-label--lone">Lyrics</span>
+        <span v-if="translating" class="translation-status mono-stamp">{{
+          $t('lyrics.translating')
+        }}</span>
+        <button
+          v-else-if="translationFailed && showLyricsTranslation && !noLyric"
+          type="button"
+          class="translation-status translation-retry mono-stamp"
+          @click="retryTranslation"
+        >
+          {{ $t('lyrics.translateRetry') }}
+        </button>
       </div>
 
       <!-- Lyrics column -->
@@ -265,7 +285,7 @@ import '@/assets/css/slider.css';
 import ContextMenu from '@/components/ContextMenu.vue';
 import { formatTrackTime } from '@/utils/common';
 import { resizeImage, handleCoverError } from '@/utils/filters';
-import { getLyric } from '@/api/track';
+import { getLyric, translateLyric } from '@/api/track';
 import { lyricParser, copyLyric } from '@/utils/lyrics';
 import {
   hasListSource,
@@ -289,6 +309,11 @@ export default {
       lyricType: 'translation',
       highlightLyricIndex: -1,
       loadedLyricTrackId: 0,
+      loadedLyricLang: '',
+      plainKeepIndices: null,
+      lyricRequestSeq: 0,
+      translating: false,
+      translationFailed: false,
       isFullscreen: !!document.fullscreenElement,
       rightClickLyric: null,
     };
@@ -301,12 +326,29 @@ export default {
     imageUrl() {
       return resizeImage(this.player.currentTrack?.al?.picUrl, 256);
     },
+    showLyricsTranslation() {
+      return this.$store.state.settings.showLyricsTranslation ?? true;
+    },
+    lyricTranslationLang() {
+      return this.$store.state.settings.lyricTranslationLang || 'zh-CN';
+    },
     isShowLyricTypeSwitch() {
       return this.romalyric.length > 0 && this.tlyric.length > 0;
     },
     lyricToShow() {
       const secondary =
         this.lyricType === 'translation' ? this.tlyric : this.romalyric;
+      if (this.isUnsynced) {
+        return this.lyric
+          .map(({ time, content }, idx) => {
+            if (!content) return null;
+            const item = { time, content, contents: [content] };
+            const extra = secondary[idx]?.content;
+            if (extra && extra !== '//') item.contents.push(extra);
+            return item;
+          })
+          .filter(Boolean);
+      }
       const secondaryByTime = new Map(
         secondary
           .filter(item => Boolean(item.rawTime))
@@ -351,14 +393,46 @@ export default {
     },
     showLyrics(show) {
       if (show) {
-        if (this.loadedLyricTrackId !== this.currentTrack?.id) {
-          this.getLyric();
+        const expectedLang = this.showLyricsTranslation
+          ? this.lyricTranslationLang
+          : '';
+        if (
+          this.loadedLyricTrackId !== this.currentTrack?.id ||
+          (this.showLyricsTranslation && this.loadedLyricLang !== expectedLang)
+        ) {
+          this.getLyric({
+            preserveScroll: this.loadedLyricTrackId === this.currentTrack?.id,
+          });
         }
         this.setLyricsInterval();
         this.$store.commit('enableScrolling', false);
       } else {
         clearInterval(this.lyricsInterval);
         this.$store.commit('enableScrolling', true);
+      }
+    },
+    showLyricsTranslation(enabled) {
+      if (!enabled) {
+        this.translating = false;
+        this.translationFailed = false;
+        return;
+      }
+      if (
+        this.showLyrics &&
+        this.currentTrack?.id &&
+        this.loadedLyricLang !== this.lyricTranslationLang
+      ) {
+        this.getLyric({ preserveScroll: true });
+      }
+    },
+    lyricTranslationLang() {
+      this.loadedLyricLang = '';
+      if (
+        this.showLyrics &&
+        this.showLyricsTranslation &&
+        this.currentTrack?.id
+      ) {
+        this.getLyric({ preserveScroll: true });
       }
     },
   },
@@ -418,13 +492,73 @@ export default {
         params: { id: String(this.album.id) },
       });
     },
-    getLyric() {
+    toggleTranslationSetting() {
+      this.$store.commit('updateSettings', {
+        key: 'showLyricsTranslation',
+        value: !this.showLyricsTranslation,
+      });
+    },
+    retryTranslation() {
+      const trackId = this.currentTrack?.id;
+      if (!trackId || !this.showLyricsTranslation) return;
+      const seq = ++this.lyricRequestSeq;
+      this.requestTranslation(trackId, this.lyricTranslationLang, seq);
+    },
+    requestTranslation(trackId, targetLang, seq) {
+      this.translating = true;
+      this.translationFailed = false;
+      return translateLyric(trackId, targetLang)
+        .then(trData => {
+          if (
+            seq !== this.lyricRequestSeq ||
+            this.currentTrack?.id !== trackId ||
+            !this.showLyricsTranslation ||
+            this.lyricTranslationLang !== targetLang
+          ) {
+            return;
+          }
+          this.translating = false;
+          if (trData?.translationError) {
+            this.translationFailed = true;
+            return;
+          }
+          this.loadedLyricLang = targetLang;
+          let { tlyric } = lyricParser(trData);
+          if (this.isUnsynced && Array.isArray(this.plainKeepIndices)) {
+            tlyric = this.plainKeepIndices.map(
+              i => tlyric[i] || { rawTime: '', time: -1, content: '' }
+            );
+          }
+          this.tlyric = tlyric;
+          if (tlyric.length > 0) {
+            this.lyricType = 'translation';
+          }
+        })
+        .catch(() => {
+          if (seq === this.lyricRequestSeq && this.currentTrack?.id === trackId) {
+            this.translating = false;
+            this.translationFailed = true;
+          }
+        });
+    },
+    getLyric(options = {}) {
+      const { preserveScroll = false } = options;
       const trackId = this.currentTrack?.id;
       if (!trackId) return;
-      return getLyric(trackId).then(data => {
-        if (this.currentTrack?.id !== trackId) return false;
+      const seq = ++this.lyricRequestSeq;
+      const targetLang = this.showLyricsTranslation
+        ? this.lyricTranslationLang
+        : '';
+      this.translating = false;
+      this.translationFailed = false;
+      return getLyric(trackId, targetLang).then(data => {
+        if (seq !== this.lyricRequestSeq || this.currentTrack?.id !== trackId) {
+          return false;
+        }
         this.loadedLyricTrackId = trackId;
+        this.loadedLyricLang = data?.needsTranslation ? '' : targetLang;
         const resetScroll = () => {
+          if (preserveScroll) return;
           this.$nextTick(() => {
             if (this.$refs.lyricsContainer) {
               this.$refs.lyricsContainer.scrollTop = 0;
@@ -435,14 +569,24 @@ export default {
           this.lyric = [];
           this.tlyric = [];
           this.romalyric = [];
+          this.plainKeepIndices = null;
           this.highlightLyricIndex = -1;
           resetScroll();
           return false;
         } else {
           let { lyric, tlyric, romalyric } = lyricParser(data);
-          lyric = lyric.filter(
-            l => !/^作(词|曲)\s*(:|：)\s*无$/.exec(l.content)
-          );
+          const isPlainRaw = lyric.length > 0 && lyric.every(l => l.time < 0);
+          const keepIndices = [];
+          lyric = lyric.filter((l, idx) => {
+            const keep = !/^作(词|曲)\s*(:|：)\s*无$/.exec(l.content);
+            if (keep) keepIndices.push(idx);
+            return keep;
+          });
+          if (isPlainRaw && tlyric.length > 0) {
+            tlyric = keepIndices.map(
+              i => tlyric[i] || { rawTime: '', time: -1, content: '' }
+            );
+          }
           let includeAM =
             lyric.length <= 10 &&
             lyric.map(l => l.content).includes('纯音乐，请欣赏');
@@ -460,6 +604,7 @@ export default {
             this.lyric = [];
             this.tlyric = [];
             this.romalyric = [];
+            this.plainKeepIndices = null;
             this.highlightLyricIndex = -1;
             resetScroll();
             return false;
@@ -467,7 +612,10 @@ export default {
             this.lyric = lyric;
             this.tlyric = tlyric;
             this.romalyric = romalyric;
-            this.highlightLyricIndex = -1;
+            this.plainKeepIndices = isPlainRaw ? keepIndices : null;
+            if (!preserveScroll) {
+              this.highlightLyricIndex = -1;
+            }
             if (tlyric.length * romalyric.length > 0) {
               this.lyricType = 'translation';
             } else {
@@ -484,6 +632,9 @@ export default {
               });
             }
             resetScroll();
+            if (data?.needsTranslation && targetLang && this.showLyrics) {
+              this.requestTranslation(trackId, targetLang, seq);
+            }
             return true;
           }
         }
@@ -708,11 +859,52 @@ export default {
   }
 }
 
+.translate-toggle-btn {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  border: 1px solid transparent;
+
+  &.active {
+    color: var(--tape-orange);
+    background: var(--tape-orange-soft);
+    border-color: var(--housing-hairline);
+  }
+
+  &.loading {
+    opacity: 0.72;
+  }
+}
+
 /* ------------ REGION LABEL ------------ */
 .lyrics-region {
   padding: 14px 5vw 0;
   display: flex;
+  align-items: center;
   justify-content: center;
+  gap: 10px;
+}
+
+.translation-status {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--ink-soft);
+}
+
+.translation-retry {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--housing-hairline);
+  background: var(--housing-elev);
+  color: var(--ink-mid);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+
+  &:hover {
+    color: var(--tape-orange);
+    border-color: var(--tape-orange);
+  }
 }
 
 /* ------------ LYRICS COLUMN ------------ */
@@ -819,6 +1011,10 @@ export default {
 
     .content span {
       opacity: 0.82;
+    }
+
+    .content span.translation {
+      opacity: 0.56;
     }
   }
 

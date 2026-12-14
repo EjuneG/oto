@@ -50,6 +50,20 @@
             </div>
           </div>
 
+          <div v-if="showLyricsTranslation" class="setting-row">
+            <div class="row-left">
+              <div class="row-title">{{ $t('settings.page.appearance.translationLangTitle') }}</div>
+              <div class="row-desc">{{ $t('settings.page.appearance.translationLangDesc') }}</div>
+            </div>
+            <div class="row-right">
+              <HwSelect
+                v-model="lyricTranslationLang"
+                :options="lyricTranslationLangOptions"
+                variant="sans"
+              />
+            </div>
+          </div>
+
           <div class="setting-row">
             <div class="row-left">
               <div class="row-title">{{ $t('settings.showLyricsTime') }}</div>
@@ -571,10 +585,28 @@
                 type="button"
                 class="hw-btn"
                 :disabled="vaultSyncing"
-                @click="syncVaultNow"
+                @click="applyVaultDir"
               >
                 {{ $t('settings.page.advanced.vaultApplySync') }}
               </button>
+            </div>
+
+            <div class="setting-row vault-option-row">
+              <div class="row-left">
+                <div class="row-title">{{ $t('settings.page.advanced.vaultSyncAudioTitle') }}</div>
+                <div class="row-desc">{{ $t('settings.page.advanced.vaultSyncAudioDesc') }}</div>
+              </div>
+              <div class="row-right">
+                <label class="hw-switch">
+                  <input
+                    :checked="vault.syncAudio"
+                    type="checkbox"
+                    :disabled="vaultSyncing"
+                    @change="toggleVaultSyncAudio($event.target.checked)"
+                  />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -769,6 +801,7 @@ export default {
         baseDir: '',
         vaultDir: '',
         snapshotExists: false,
+        syncAudio: false,
         lastSyncMs: 0,
       },
       appUpdate: {
@@ -891,6 +924,18 @@ export default {
         { value: 36, label: this.$t('settings.page.appearance.lyricSizeLarge') },
       ];
     },
+    lyricTranslationLangOptions() {
+      return [
+        { value: 'zh-CN', label: '简体中文' },
+        { value: 'zh-TW', label: '繁體中文' },
+        { value: 'en', label: 'English' },
+        { value: 'ja', label: '日本語' },
+        { value: 'ko', label: '한국어' },
+        { value: 'fr', label: 'Français' },
+        { value: 'de', label: 'Deutsch' },
+        { value: 'es', label: 'Español' },
+      ];
+    },
     lang: {
       get() {
         return this.settings.lang;
@@ -953,6 +998,17 @@ export default {
         this.$store.commit('updateSettings', {
           key: 'showLyricsTranslation',
           value,
+        });
+      },
+    },
+    lyricTranslationLang: {
+      get() {
+        return this.settings.lyricTranslationLang || 'zh-CN';
+      },
+      set(value) {
+        this.$store.commit('updateSettings', {
+          key: 'lyricTranslationLang',
+          value: value || 'zh-CN',
         });
       },
     },
@@ -1114,6 +1170,7 @@ export default {
             baseDir: res.baseDir || '',
             vaultDir: res.vaultDir || '',
             snapshotExists: Boolean(res.snapshotExists),
+            syncAudio: Boolean(res.syncAudio),
             lastSyncMs: res.lastSyncMs || 0,
           };
           if (res.vaultDir && !this.vaultDirInput) {
@@ -1138,6 +1195,47 @@ export default {
         );
       }
     },
+    async toggleVaultSyncAudio(enabled) {
+      this.vault.syncAudio = Boolean(enabled);
+      try {
+        const res = await tauriInvoke('ipc_invoke', {
+          channel: 'vault:config',
+          args: [{ syncAudio: Boolean(enabled) }],
+        });
+        if (res) {
+          this.vault.syncAudio = Boolean(res.syncAudio);
+        }
+      } catch (e) {
+        console.debug('vault:config error:', e);
+      }
+    },
+    async applyVaultDir() {
+      const trimmed = (this.vaultDirInput || '').trim();
+      if (!trimmed) {
+        if (!this.vault.vaultDir) {
+          this.showToast(this.$t('settings.page.toast.vaultNeedDir'));
+          return;
+        }
+        try {
+          await tauriInvoke('ipc_invoke', {
+            channel: 'vault:config',
+            args: [{ vaultDir: '' }],
+          });
+          this.vault.vaultDir = '';
+          this.vault.snapshotExists = false;
+          this.showToast(this.$t('settings.page.toast.vaultDisabled'));
+          this.fetchVaultStatus();
+        } catch (e) {
+          this.showToast(
+            this.$t('settings.page.toast.vaultError', {
+              error: e?.message || e,
+            })
+          );
+        }
+        return;
+      }
+      await this.syncVaultNow();
+    },
     async syncVaultNow() {
       const target = (this.vaultDirInput || this.vault.vaultDir || '').trim();
       if (!target) {
@@ -1148,15 +1246,22 @@ export default {
       try {
         const res = await tauriInvoke('ipc_invoke', {
           channel: 'vault:sync',
-          args: [{ vaultDir: target }],
+          args: [{ vaultDir: target, syncAudio: Boolean(this.vault.syncAudio) }],
         });
         if (res && res.ok) {
-          this.showToast(
-            this.$t('settings.page.toast.vaultSynced', {
-              pushed: res.audioPushed || 0,
-              pulled: res.audioPulled || 0,
-            })
-          );
+          const kb = Math.max(1, Math.round((res.manifestBytes || 0) / 1024));
+          const toastMsg = res.syncAudio
+            ? this.$t('settings.page.toast.vaultSynced', {
+                playlists: res.playlistsSynced || 0,
+                pushed: res.audioPushed || 0,
+                pulled: res.audioPulled || 0,
+              })
+            : this.$t('settings.page.toast.vaultSyncedMeta', {
+                playlists: res.playlistsSynced || 0,
+                tracks: res.tracksSynced || 0,
+                kb,
+              });
+          this.showToast(toastMsg);
           this.refreshLibraryStores();
           this.fetchCacheStats();
           this.fetchVaultStatus();
@@ -2036,6 +2141,11 @@ export default {
     padding-top: 2px;
     border-top: none;
   }
+}
+
+.vault-option-row {
+  padding: 6px 0 0;
+  border-top: none;
 }
 
 .group-head-row {

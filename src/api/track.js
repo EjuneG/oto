@@ -49,26 +49,30 @@ export function getTrackDetail(ids) {
 }
 
 const inFlightLyricRequests = new Map();
+const inFlightTranslateRequests = new Map();
 
 /**
  * 获取歌词（带并发请求去重，避免主界面与迷你磁带机切歌时双发）
  * @param {number|string} id
+ * @param {string} [lang] 可选目标翻译语言（如 'zh-CN'）；传入时会一并命中后端译文缓存或返回 needsTranslation 标记
  */
-export function getLyric(id) {
-  const key = String(id);
+export function getLyric(id, lang = '') {
+  const normLang = typeof lang === 'string' ? lang.trim() : '';
+  const key = normLang ? `${id}::${normLang}` : String(id);
   const fetchLatest = () => {
     if (inFlightLyricRequests.has(key)) {
       return inFlightLyricRequests.get(key);
     }
+    const params = normLang ? { id, lang: normLang } : { id };
     const req = request({
       url: '/lyric',
       method: 'get',
-      params: {
-        id,
-      },
+      params,
     })
       .then(result => {
-        cacheLyric(id, result);
+        if (!result?.needsTranslation) {
+          cacheLyric(id, result, normLang);
+        }
         return result;
       })
       .finally(() => {
@@ -78,9 +82,38 @@ export function getLyric(id) {
     return req;
   };
 
-  return getLyricFromCache(id).then(result => {
+  return getLyricFromCache(id, normLang).then(result => {
     return result ?? fetchLatest();
   });
+}
+
+/**
+ * 按需翻译歌词并写入后端 SQLite 持久化缓存
+ * @param {number|string} id
+ * @param {string} [lang='zh-CN']
+ */
+export function translateLyric(id, lang = 'zh-CN') {
+  const normLang = (typeof lang === 'string' && lang.trim()) || 'zh-CN';
+  const key = `${id}::${normLang}`;
+  if (inFlightTranslateRequests.has(key)) {
+    return inFlightTranslateRequests.get(key);
+  }
+  const req = request({
+    url: '/lyric/translate',
+    method: 'get',
+    params: { id, lang: normLang },
+  })
+    .then(result => {
+      if (result && !result.translationError) {
+        cacheLyric(id, result, normLang);
+      }
+      return result;
+    })
+    .finally(() => {
+      inFlightTranslateRequests.delete(key);
+    });
+  inFlightTranslateRequests.set(key, req);
+  return req;
 }
 
 export function topSong() {

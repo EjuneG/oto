@@ -78,14 +78,23 @@ export function getTrackDetailFromCache(ids) {
   return Promise.resolve({ songs, privileges });
 }
 
-export function cacheLyric(id, lyrics) {
-  if (id === undefined || id === null || !lyrics) return;
-  lyricMemoryCache.set(String(id), lyrics);
+function lyricCacheKey(id, lang = '') {
+  const norm = typeof lang === 'string' ? lang.trim() : '';
+  return norm ? `${id}::${norm}` : String(id);
 }
 
-export function getLyricFromCache(id) {
+export function cacheLyric(id, lyrics, lang = '') {
+  if (id === undefined || id === null || !lyrics) return;
+  lyricMemoryCache.set(lyricCacheKey(id, lang), lyrics);
+}
+
+export function getLyricFromCache(id, lang = '') {
   if (id === undefined || id === null) return Promise.resolve(undefined);
-  return Promise.resolve(lyricMemoryCache.get(String(id)));
+  return Promise.resolve(lyricMemoryCache.get(lyricCacheKey(id, lang)));
+}
+
+export function clearLyricCache() {
+  lyricMemoryCache.clear();
 }
 
 export function cacheAlbum(id, album) {

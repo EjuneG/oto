@@ -21,6 +21,7 @@ let localStorage = {
     enableReversedMode: false,
     nyancatStyle: false,
     showLyricsTranslation: true,
+    lyricTranslationLang: 'zh-CN',
     lyricsBackground: false,
     enableOsdlyricsSupport: false,
     closeAppOption: 'minimizeToTray',

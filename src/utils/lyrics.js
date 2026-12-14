@@ -1,8 +1,12 @@
 export function lyricParser(lrc) {
+  const lyric = parseLyric(lrc?.lrc?.lyric || '', { allowPlainFallback: true });
+  const isPlainMain = lyric.length > 0 && lyric.every(l => l.time < 0);
   return {
-    lyric: parseLyric(lrc?.lrc?.lyric || '', { allowPlainFallback: true }),
+    lyric,
     tlyric: parseLyric(lrc?.tlyric?.lyric || '', {
-      skipSlashPlaceholder: true,
+      allowPlainFallback: isPlainMain,
+      skipSlashPlaceholder: !isPlainMain,
+      preserveSlashPlaceholder: isPlainMain,
     }),
     romalyric: parseLyric(lrc?.romalrc?.lyric || '', {
       skipSlashPlaceholder: true,
@@ -33,7 +37,11 @@ const leadingTimestampsRegex = /^(?:\[\d+:\d+(?:[.:]\d+)?\])+\s*/;
  * @example parseLyric("[00:00.00] Hello, World!\n[00:00.10] Test\n");
  */
 function parseLyric(lrc, options = {}) {
-  const { allowPlainFallback = false, skipSlashPlaceholder = false } = options;
+  const {
+    allowPlainFallback = false,
+    skipSlashPlaceholder = false,
+    preserveSlashPlaceholder = false,
+  } = options;
 
   /**
    * A sorted list of parsed lyric and its timestamp.
@@ -104,7 +112,7 @@ function parseLyric(lrc, options = {}) {
       return plainLines.map(content => ({
         rawTime: '',
         time: -1,
-        content,
+        content: preserveSlashPlaceholder && content === '//' ? '' : content,
       }));
     }
   }
