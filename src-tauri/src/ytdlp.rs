@@ -97,65 +97,89 @@ impl Default for ImportJobs {
 
 pub fn ytdlp_candidates(explicit: Option<&str>) -> Vec<String> {
     let mut list = Vec::new();
+    // 1. User-configured explicit override always wins.
     if let Some(s) = explicit.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         list.push(s.to_string());
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            list.push(dir.join("yt-dlp.exe").to_string_lossy().to_string());
-            list.push(dir.join("yt-dlp").to_string_lossy().to_string());
-            list.push(dir.join("bin").join("yt-dlp.exe").to_string_lossy().to_string());
-            list.push(dir.join("bin").join("yt-dlp").to_string_lossy().to_string());
-        }
-    }
-    let base_dir = crate::db::Database::resolve_base_dir();
-    list.push(base_dir.join("bin").join("yt-dlp.exe").to_string_lossy().to_string());
-    list.push(base_dir.join("bin").join("yt-dlp").to_string_lossy().to_string());
+    // 2. Prefer user / system-installed yt-dlp so users who maintain their own
+    //    (e.g. via pip/pipx/winget/scoop/package manager) get their latest version.
+    #[cfg(not(windows))]
     if let Some(home) = dirs::home_dir() {
         list.push(home.join(".local/bin/yt-dlp").to_string_lossy().to_string());
-        list.push(home.join("scoop/shims/yt-dlp.exe").to_string_lossy().to_string());
     }
     #[cfg(windows)]
     {
         list.push("yt-dlp.exe".to_string());
     }
     list.push("yt-dlp".to_string());
+    #[cfg(windows)]
+    if let Some(home) = dirs::home_dir() {
+        list.push(home.join("scoop/shims/yt-dlp.exe").to_string_lossy().to_string());
+    }
     #[cfg(not(windows))]
     {
         list.push("/usr/local/bin/yt-dlp".to_string());
         list.push("/usr/bin/yt-dlp".to_string());
         list.push("/snap/bin/yt-dlp".to_string());
     }
+    // 3. Oto data-dir binary (user-dropped override in app data dir).
+    let base_dir = crate::db::Database::resolve_base_dir();
+    #[cfg(windows)]
+    list.push(base_dir.join("bin").join("yt-dlp.exe").to_string_lossy().to_string());
+    list.push(base_dir.join("bin").join("yt-dlp").to_string_lossy().to_string());
+    // 4. Bundled fallback shipped alongside the Oto executable (e.g. Windows NSIS installer).
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            {
+                list.push(dir.join("yt-dlp.exe").to_string_lossy().to_string());
+                list.push(dir.join("bin").join("yt-dlp.exe").to_string_lossy().to_string());
+            }
+            list.push(dir.join("yt-dlp").to_string_lossy().to_string());
+            list.push(dir.join("bin").join("yt-dlp").to_string_lossy().to_string());
+        }
+    }
     list
 }
 
 pub fn ffmpeg_candidates() -> Vec<String> {
     let mut list = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            list.push(dir.join("ffmpeg.exe").to_string_lossy().to_string());
-            list.push(dir.join("ffmpeg").to_string_lossy().to_string());
-            list.push(dir.join("bin").join("ffmpeg.exe").to_string_lossy().to_string());
-            list.push(dir.join("bin").join("ffmpeg").to_string_lossy().to_string());
-        }
+    // 1. Prefer user / system-installed ffmpeg.
+    #[cfg(not(windows))]
+    if let Some(home) = dirs::home_dir() {
+        list.push(home.join(".local/bin/ffmpeg").to_string_lossy().to_string());
     }
-    let base_dir = crate::db::Database::resolve_base_dir();
-    list.push(base_dir.join("bin").join("ffmpeg.exe").to_string_lossy().to_string());
-    list.push(base_dir.join("bin").join("ffmpeg").to_string_lossy().to_string());
     #[cfg(windows)]
     {
         list.push("ffmpeg.exe".to_string());
     }
     list.push("ffmpeg".to_string());
+    #[cfg(windows)]
+    if let Some(home) = dirs::home_dir() {
+        list.push(home.join("scoop/shims/ffmpeg.exe").to_string_lossy().to_string());
+    }
     #[cfg(not(windows))]
     {
-        list.push("/usr/bin/ffmpeg".to_string());
         list.push("/usr/local/bin/ffmpeg".to_string());
+        list.push("/usr/bin/ffmpeg".to_string());
         list.push("/snap/bin/ffmpeg".to_string());
     }
-    if let Some(home) = dirs::home_dir() {
-        list.push(home.join(".local/bin/ffmpeg").to_string_lossy().to_string());
-        list.push(home.join("scoop/shims/ffmpeg.exe").to_string_lossy().to_string());
+    // 2. Oto data-dir binary.
+    let base_dir = crate::db::Database::resolve_base_dir();
+    #[cfg(windows)]
+    list.push(base_dir.join("bin").join("ffmpeg.exe").to_string_lossy().to_string());
+    list.push(base_dir.join("bin").join("ffmpeg").to_string_lossy().to_string());
+    // 3. Bundled fallback alongside the Oto executable.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            {
+                list.push(dir.join("ffmpeg.exe").to_string_lossy().to_string());
+                list.push(dir.join("bin").join("ffmpeg.exe").to_string_lossy().to_string());
+            }
+            list.push(dir.join("ffmpeg").to_string_lossy().to_string());
+            list.push(dir.join("bin").join("ffmpeg").to_string_lossy().to_string());
+        }
     }
     list
 }
@@ -1731,5 +1755,43 @@ mod tests {
         // Clean up active foreground slots
         activate_foreground_track_scoped(ForegroundScope::Desktop, 1002, None);
         activate_foreground_track_scoped(ForegroundScope::Web, 2001, None);
+    }
+
+    #[test]
+    fn test_ytdlp_candidates_prefer_system_over_bundled() {
+        let cands = ytdlp_candidates(Some("/custom/yt-dlp"));
+        assert_eq!(cands.first().map(String::as_str), Some("/custom/yt-dlp"));
+
+        let path_idx = cands
+            .iter()
+            .position(|c| c == "yt-dlp")
+            .expect("PATH yt-dlp candidate missing");
+        let exe_dir = env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let bundled_idx = cands
+            .iter()
+            .position(|c| c == &exe_dir.join("bin").join("yt-dlp").to_string_lossy())
+            .expect("bundled yt-dlp fallback missing");
+        assert!(
+            path_idx < bundled_idx,
+            "system PATH yt-dlp ({path_idx}) should precede bundled fallback ({bundled_idx})"
+        );
+    }
+
+    #[test]
+    fn test_ffmpeg_candidates_prefer_system_over_bundled() {
+        let cands = ffmpeg_candidates();
+        let path_idx = cands
+            .iter()
+            .position(|c| c == "ffmpeg")
+            .expect("PATH ffmpeg candidate missing");
+        let exe_dir = env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let bundled_idx = cands
+            .iter()
+            .position(|c| c == &exe_dir.join("bin").join("ffmpeg").to_string_lossy())
+            .expect("bundled ffmpeg fallback missing");
+        assert!(
+            path_idx < bundled_idx,
+            "system PATH ffmpeg ({path_idx}) should precede bundled fallback ({bundled_idx})"
+        );
     }
 }
